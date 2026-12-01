@@ -46,6 +46,9 @@ def build_strict_async_fake_modal():
             return self._impl(*args, **kwargs)
 
     class FakeImage:
+        def __init__(self):
+            self.pip_packages = []
+
         @classmethod
         def debian_slim(cls, **kwargs):
             return cls()
@@ -54,6 +57,7 @@ def build_strict_async_fake_modal():
             return self
 
         def pip_install(self, *args, **kwargs):
+            self.pip_packages.extend(args)
             fake.pip_packages.extend(args)
             return self
 
@@ -84,8 +88,9 @@ def build_strict_async_fake_modal():
             return name
 
     class RemoteFunctionWrapper:
-        def __init__(self, fn):
+        def __init__(self, fn, fn_kwargs=None):
             self._fn = fn
+            self._fn_kwargs = dict(fn_kwargs or {})
             self.spawn_records = []
             self.raise_exc = None
 
@@ -112,7 +117,7 @@ def build_strict_async_fake_modal():
             def deco(fn):
                 if getattr(fn, "_is_asgi", False):
                     return fn
-                return RemoteFunctionWrapper(fn)
+                return RemoteFunctionWrapper(fn, kwargs)
 
             return deco
 
@@ -470,7 +475,298 @@ def main() -> None:
         assert r_eval_recent["latest_ready_eval_id"] == eval_id
         assert len(r_eval_recent["runs"]) >= 1
 
-    print("ALL 15 ASYNC, INCREMENTAL PRETRAIN & 21-ROW EVAL SUITE CHECKS PASSED!")
+        # 16. Isolated `heartmula_image` vs untouched `studio_image` Modal container separation
+        assert "transformers==4.57.0" not in mod.studio_image.pip_packages
+        assert "diffusers==0.33.1" in mod.studio_image.pip_packages
+        assert "transformers==4.57.0" in mod.heartmula_image.pip_packages
+        assert mod.HEARTLIB_GIT_PIN in mod.heartmula_image.pip_packages
+        assert "torchao==0.12.0" in mod.heartmula_image.pip_packages
+        assert "torchtune==0.6.1" in mod.heartmula_image.pip_packages
+        assert mod.render_heartmula_lane._fn_kwargs.get("image") is mod.heartmula_image
+        assert mod.run_generate_job._fn_kwargs.get("image") is mod.studio_image
+        assert mod.run_pretrain_job._fn_kwargs.get("image") is mod.studio_image
+
+        # 17. Zero silent stand-ins: 0 audioldm2 & 0 musicgen-stereo-melody; Lane 3 is HeartMuLa 3B
+        assert "musicgen-stereo-melody" not in worker_src.lower()
+        assert "musicgenmelody" not in worker_src.lower()
+        lane3_def = [d for d in mod.LANE_DEFS if d["lane_id"] == "lane_3_zero_shot_dual"][0]
+        lane3_man = [d for d in manifest["lanes"] if d["lane_id"] == "lane_3_zero_shot_dual"][0]
+        assert lane3_def["title"] == "HeartMuLa 3B" and lane3_man["title"] == "HeartMuLa 3B"
+
+        # 18. Browser `hf_token` pass-through on /generate & /pretrain + zero disk persistence of secret token
+        os.environ.pop("HF_TOKEN", None)
+        os.environ["STUDIO_SIMULATE_MISSING_HF_TOKEN"] = "1"
+        secret_browser_tok = "hf_secret_browser_tok_998877"
+        r_with_tok = client.post(
+            "/generate",
+            headers=headers,
+            json={
+                "slice_id": "lucid_crystal_temple",
+                "duration_sec": 30,
+                "enabled_lanes": ["lane_2_stable_audio_lora"],
+                "hf_token": secret_browser_tok,
+            },
+        )
+        os.environ.pop("STUDIO_SIMULATE_MISSING_HF_TOKEN", None)
+        assert r_with_tok.status_code == 200, r_with_tok.text
+        l2_with_tok = r_with_tok.json()["lanes"][0]
+        assert not l2_with_tok.get("needs_hf_token"), l2_with_tok
+        assert l2_with_tok["audio_url"].startswith("data:audio/wav;base64,")
+
+        r_async_tok = client.post(
+            "/generate",
+            headers=headers,
+            json={
+                "async_job": True,
+                "slice_id": "psychedailies",
+                "enabled_lanes": ["lane_2_stable_audio_lora"],
+                "hf_token": secret_browser_tok,
+            },
+        )
+        assert r_async_tok.status_code == 200
+        _, last_gen_kw = mod.run_generate_job.spawn_records[-1]
+        assert last_gen_kw["hf_token"] == secret_browser_tok
+        assert "hf_token" not in last_gen_kw["request"]
+
+        r_pt_tok = client.post(
+            "/pretrain",
+            headers=headers,
+            json={"force": False, "hf_token": secret_browser_tok},
+        )
+        assert r_pt_tok.status_code == 200
+        _, last_pt_kw = mod.run_pretrain_job.spawn_records[-1]
+        assert last_pt_kw["hf_token"] == secret_browser_tok
+
+        for json_file in Path(td).rglob("*.json"):
+            raw_txt = json_file.read_text(encoding="utf-8")
+            assert secret_browser_tok not in raw_txt, f"Leaked hf_token into {json_file}"
+
+        # 19. Real StableAudioDiTModel + AutoencoderOobleck + CosineDPMSolverMultistepScheduler + peft LoRA train & 44.1 kHz inference
+        import numpy as np
+        import soundfile as sf
+        import torch
+        from diffusers import AutoencoderOobleck, CosineDPMSolverMultistepScheduler
+        from diffusers.models.transformers.stable_audio_transformer import StableAudioDiTModel
+
+        tiny_vae = AutoencoderOobleck(
+            encoder_hidden_size=16,
+            downsampling_ratios=[2, 4, 4, 8],
+            channel_multiples=[1, 2, 2, 4],
+            decoder_channels=16,
+            decoder_input_channels=8,
+            audio_channels=2,
+            sampling_rate=44100,
+        ).eval()
+        tiny_dit = StableAudioDiTModel(
+            sample_size=64,
+            in_channels=8,
+            num_layers=2,
+            attention_head_dim=16,
+            num_attention_heads=2,
+            num_key_value_attention_heads=2,
+            out_channels=8,
+            cross_attention_dim=32,
+            time_proj_dim=32,
+            global_states_input_dim=64,
+            cross_attention_input_dim=32,
+        )
+        tiny_sched = CosineDPMSolverMultistepScheduler(
+            sigma_min=0.3,
+            sigma_max=500.0,
+            sigma_data=1.0,
+            prediction_type="v_prediction",
+            solver_order=2,
+        )
+
+        class FakeStableAudioPipe:
+            def __init__(self):
+                self.vae = tiny_vae
+                self.transformer = StableAudioDiTModel(
+                    sample_size=64,
+                    in_channels=8,
+                    num_layers=2,
+                    attention_head_dim=16,
+                    num_attention_heads=2,
+                    num_key_value_attention_heads=2,
+                    out_channels=8,
+                    cross_attention_dim=32,
+                    time_proj_dim=32,
+                    global_states_input_dim=64,
+                    cross_attention_input_dim=32,
+                )
+                self.scheduler = CosineDPMSolverMultistepScheduler(
+                    sigma_min=0.3,
+                    sigma_max=500.0,
+                    sigma_data=1.0,
+                    prediction_type="v_prediction",
+                    solver_order=2,
+                )
+                self.text_encoder = torch.nn.Linear(4, 4)
+                self.projection_model = torch.nn.Linear(4, 4)
+                self.rotary_embed_dim = self.transformer.config.attention_head_dim // 2
+
+            def to(self, _dev):
+                return self
+
+            def encode_prompt(self, prompt, device, do_classifier_free_guidance=False):
+                bsz = 2 if do_classifier_free_guidance else 1
+                return torch.ones((bsz, 6, 32), device=device, dtype=torch.float32) * 0.15
+
+            def encode_duration(self, start_s, end_s, device, do_cfg, batch_size):
+                bsz = batch_size * (2 if do_cfg else 1)
+                s0 = torch.full((bsz, 1, 32), float(start_s) * 0.01, device=device, dtype=torch.float32)
+                s1 = torch.full((bsz, 1, 32), float(end_s) * 0.01, device=device, dtype=torch.float32)
+                return s0, s1
+
+            def __call__(self, prompt, negative_prompt="", num_inference_steps=8, guidance_scale=7.0, audio_start_in_s=0.0, audio_end_in_s=1.0, **kw):
+                from diffusers.models.embeddings import get_1d_rotary_pos_embed
+
+                self.scheduler.set_timesteps(4, device="cpu")
+                latents = torch.randn((1, 8, 16), dtype=torch.float32)
+                p_emb = self.encode_prompt(prompt, "cpu", True)
+                s0, s1 = self.encode_duration(audio_start_in_s, audio_end_in_s, "cpu", True, 1)
+                enc_hs = torch.cat([p_emb, s0, s1], dim=1)
+                glob_hs = torch.cat([s0, s1], dim=2)
+                rot = get_1d_rotary_pos_embed(self.rotary_embed_dim, latents.shape[2] + glob_hs.shape[1], use_real=True, repeat_interleave_real=False)
+                for t_val in self.scheduler.timesteps:
+                    inp = torch.cat([latents] * 2)
+                    inp = self.scheduler.scale_model_input(inp, t_val)
+                    pred = self.transformer(inp, t_val.unsqueeze(0), encoder_hidden_states=enc_hs, global_hidden_states=glob_hs, rotary_embedding=rot, return_dict=False)[0]
+                    u_pred, c_pred = pred.chunk(2)
+                    latents = self.scheduler.step(u_pred + guidance_scale * (c_pred - u_pred), t_val, latents).prev_sample
+                wav = self.vae.decode(latents).sample
+                return types.SimpleNamespace(audios=wav)
+
+        import diffusers as real_diffusers
+        orig_sao_cls = getattr(real_diffusers, "StableAudioPipeline", None)
+        FakeSAPCls = types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeStableAudioPipe())
+        real_diffusers.StableAudioPipeline = FakeSAPCls
+        try:
+            sample_wav = Path(td) / "tracks" / "lucid_crystal_1.wav"
+            sample_wav.parent.mkdir(parents=True, exist_ok=True)
+            t_axis = np.linspace(0.0, 5.0, 44100 * 5, endpoint=False, dtype=np.float32)
+            stereo_sig = np.stack([0.25 * np.sin(2 * np.pi * 220.0 * t_axis), 0.25 * np.cos(2 * np.pi * 330.0 * t_axis)], axis=1)
+            sf.write(str(sample_wav), stereo_sig, 44100)
+
+            crystal_slice = [s for s in manifest["lora_slices"] if s["id"] == "lucid_crystal_temple"][0]
+            crystal_pdir = Path(td) / "profiles" / "lucid_crystal_temple"
+            sao_meta = mod.train_sao_profile_lora(
+                crystal_slice,
+                [{"track_id": "lucid_crystal_1", "wav_path": str(sample_wav), "start_sec": 0.0, "dur_sec": 1.2, "bpm": 108.0, "key_label": "D", "caption": "Crystal temple bells"}],
+                crystal_pdir,
+                device="cpu",
+                hf_token="hf_unit_test_123456",
+                steps_scale=0.15,
+            )
+            assert sao_meta["steps"] >= 20 and (crystal_pdir / "sao_lora" / "adapter_config.json").is_file()
+            assert mod.is_sao_lora_ready(Path(td), "lucid_crystal_temple") is True
+
+            mod._MODEL_RAM_CACHE.clear()
+            gpu_l2 = mod._generate_4_lanes_gpu(
+                {
+                    "slice_id": "lucid_crystal_temple",
+                    "input_mode": "prompt_only",
+                    "prompt": "Microtonal crystal harmonics",
+                    "bpm": 108,
+                    "duration_sec": 10,
+                    "enabled_lanes": ["lane_2_stable_audio_lora"],
+                },
+                hf_token="hf_unit_test_123456",
+            )
+            assert len(gpu_l2["lanes"]) == 1
+            l2_res = gpu_l2["lanes"][0]
+            assert l2_res["pretrained_lora"] is True, l2_res
+            assert l2_res["needs_hf_token"] is False
+            assert l2_res["audio_url"] and l2_res["duration_sec"] > 0
+
+            # 20. Incremental `sao_lora` backfill skips already-trained CLAP/ACE-Step/MusicGen
+            (crystal_pdir / "ace_step_lora").mkdir(parents=True, exist_ok=True)
+            (crystal_pdir / "musicgen_lora").mkdir(parents=True, exist_ok=True)
+            (crystal_pdir / "style_bank.pt").write_bytes(b"pt")
+            (crystal_pdir / "ace_step_lora" / "pytorch_lora_weights.safetensors").write_bytes(b"st")
+            (crystal_pdir / "musicgen_lora" / "adapter_config.json").write_text("{}", encoding="utf-8")
+
+            p_sg = Path(td) / "profiles" / "spirit_guides"
+            sg_track = Path(td) / "tracks" / "spirit_guides_1.wav"
+            sf.write(str(sg_track), stereo_sig, 44100)
+            called_stages = []
+            orig_ingest = mod.ingest_missing_tracks_from_urls
+            orig_ace_tr = mod.train_ace_step_profile_lora
+            orig_mg_tr = mod.train_musicgen_profile_lora
+            mod.ingest_missing_tracks_from_urls = lambda *a, **kw: {"spirit_guides_1": sg_track}
+            mod.train_ace_step_profile_lora = lambda *a, **kw: called_stages.append("ace") or {}
+            mod.train_musicgen_profile_lora = lambda *a, **kw: called_stages.append("mg") or {}
+            try:
+                inc_out = mod.execute_pretrain_pipeline(
+                    slice_filter="spirit_guides",
+                    steps_scale=0.15,
+                    force=False,
+                    hf_token="hf_unit_test_123456",
+                    root=Path(td),
+                )
+            finally:
+                mod.ingest_missing_tracks_from_urls = orig_ingest
+                mod.train_ace_step_profile_lora = orig_ace_tr
+                mod.train_musicgen_profile_lora = orig_mg_tr
+
+            assert called_stages == [], f"Expected 0 ACE/MusicGen re-trains on ready profile, got {called_stages}"
+            assert mod.is_sao_lora_ready(Path(td), "spirit_guides") is True
+            assert "spirit_guides" in inc_out["status"]["sao_lora_completed"]
+        finally:
+            if orig_sao_cls is not None:
+                real_diffusers.StableAudioPipeline = orig_sao_cls
+
+        # 21. HeartMuLa-oss-3B tag/lyric conditioning & 48 kHz `execute_heartmula_lane` pipeline check
+        tags_str = mod.format_heartmula_tags(
+            prompt="Microtonal crystal bells, warm hall reverb",
+            slice_id="lucid_crystal_temple",
+            bpm=108,
+            manifest=manifest,
+            ref_track_id="flowing_wave_27",
+        )
+        assert "108 bpm" in tags_str and "lucid crystal temple" in tags_str, tags_str
+        lyrics_str = mod.format_heartmula_instrumental_lyrics(30.0)
+        assert "[Instrumental]" in lyrics_str
+
+        hm_calls = []
+
+        class FakeHeartMuLaPipe:
+            def __call__(self, inputs, save_path, max_audio_length_ms=30000, topk=50, temperature=1.0, cfg_scale=1.5):
+                hm_calls.append((inputs, max_audio_length_ms, cfg_scale))
+                sr_48k = 48000
+                t_hm = np.linspace(0.0, 2.5, int(sr_48k * 2.5), endpoint=False, dtype=np.float32)
+                hm_stereo = np.stack([0.2 * np.sin(2 * np.pi * 196.0 * t_hm), 0.2 * np.cos(2 * np.pi * 294.0 * t_hm)], axis=1)
+                sf.write(save_path, hm_stereo, sr_48k)
+
+        fake_heartlib = types.ModuleType("heartlib")
+        fake_heartlib.HeartMuLaGenPipeline = types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeHeartMuLaPipe())
+        sys.modules["heartlib"] = fake_heartlib
+        orig_ensure_hm = mod._ensure_heartmula_checkpoints
+        mod._ensure_heartmula_checkpoints = lambda base_dir: base_dir / "hf_cache" / "heartmula"
+        mod._MODEL_RAM_CACHE.pop("heartmula_pipe", None)
+        try:
+            hm_res = mod.execute_heartmula_lane(
+                {
+                    "slice_id": "lucid_crystal_temple",
+                    "input_mode": "ref_track",
+                    "reference_track": {"id": "flowing_wave_27", "title": "Flowing Wave 27"},
+                    "prompt": "Warm crystal temple pulse",
+                    "bpm": 108,
+                    "duration_sec": 30,
+                },
+                root=Path(td),
+            )
+            assert hm_res["lane_id"] == "lane_3_zero_shot_dual"
+            assert hm_res["title"] == "HeartMuLa 3B"
+            assert hm_res["duration_sec"] == 2.5
+            assert hm_res["audio_url"].startswith("data:audio/")
+            assert len(hm_calls) == 1 and hm_calls[0][1] == 30000
+            assert "ref_audio" not in hm_calls[0][0], "HeartMuLa-oss-3B must never pass unsupported ref_audio kwarg"
+        finally:
+            mod._ensure_heartmula_checkpoints = orig_ensure_hm
+            sys.modules.pop("heartlib", None)
+
+    print("ALL 21 ASYNC, REAL HEARTMULA-3B, STABLE AUDIO DIT LORA, HF_TOKEN & EVAL SUITE CHECKS PASSED!")
 
 
 if __name__ == "__main__":

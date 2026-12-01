@@ -537,7 +537,7 @@ def build_manifest(music_map_dir: Path) -> dict:
             {
                 "lane_id": "lane_2_stable_audio_lora",
                 "title": "Stable Audio Open",
-                "role": "44.1 kHz stereo · HF_TOKEN",
+                "role": "44.1 kHz stereo LoRA · HF_TOKEN",
                 "base_role": "44.1 kHz stereo · HF_TOKEN",
                 "default_enabled": False,
                 "supports_prompt_only": True,
@@ -547,14 +547,14 @@ def build_manifest(music_map_dir: Path) -> dict:
             },
             {
                 "lane_id": "lane_3_zero_shot_dual",
-                "title": "MusicGen Melody (Zero-shot)",
-                "role": "32 kHz stereo reference",
-                "base_role": "32 kHz stereo reference",
+                "title": "HeartMuLa 3B",
+                "role": "48 kHz flow-codec song model",
+                "base_role": "48 kHz flow-codec song model",
                 "default_enabled": True,
                 "supports_prompt_only": True,
                 "supports_reference_audio": True,
                 "max_duration_sec": 240,
-                "license": "Apache 2.0 / MIT",
+                "license": "Apache 2.0",
             },
             {
                 "lane_id": "lane_4_musicgen_style",

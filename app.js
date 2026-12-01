@@ -1,6 +1,7 @@
 (function () {
   const LS_ENDPOINT_KEY = 'studio_modal_endpoint';
   const LS_PASSKEY_KEY = 'studio_modal_passkey';
+  const LS_HF_TOKEN_KEY = 'studio_hf_token';
   const LS_ACTIVE_JOB_KEY = 'studio_active_job_id';
   const LS_ENABLED_LANES_KEY = 'studio_enabled_lanes_v1';
   const LS_EVAL_CURATION_KEY = 'studio_eval_curation_v1';
@@ -20,6 +21,7 @@
     activePresetId: 'psychedailies_breaks',
     modalEndpoint: '',
     modalPasskey: '',
+    modalHfToken: '',
     modalErrorText: '',
     modalAuthError: false,
     pendingGenerateAfterSave: false,
@@ -105,9 +107,11 @@
     try {
       state.modalEndpoint = (localStorage.getItem(LS_ENDPOINT_KEY) || '').trim();
       state.modalPasskey = (localStorage.getItem(LS_PASSKEY_KEY) || '').trim();
+      state.modalHfToken = (localStorage.getItem(LS_HF_TOKEN_KEY) || '').trim();
     } catch (_) {
       state.modalEndpoint = '';
       state.modalPasskey = '';
+      state.modalHfToken = '';
     }
     try {
       const savedLanesRaw = localStorage.getItem(LS_ENABLED_LANES_KEY);
@@ -116,6 +120,8 @@
         if (Array.isArray(parsed)) {
           state.enabledLanes = new Set(parsed.filter((x) => typeof x === 'string' && x));
         }
+      } else if (state.modalHfToken) {
+        state.enabledLanes.add('lane_2_stable_audio_lora');
       }
     } catch (_) {}
     try {
@@ -261,7 +267,7 @@
   const SHORT_LANE_NAMES = {
     lane_1_acestep_lora: 'ACE-Step',
     lane_2_stable_audio_lora: 'Stable Audio',
-    lane_3_zero_shot_dual: 'MusicGen Melody',
+    lane_3_zero_shot_dual: 'HeartMuLa 3B',
     lane_4_musicgen_style: 'MusicGen',
   };
 
@@ -284,7 +290,7 @@
     const dur = Math.max(10, Number(durSec || 45));
     if (laneId === 'lane_1_acestep_lora') return Math.round(6 + Math.min(dur, 600) * 0.16);
     if (laneId === 'lane_2_stable_audio_lora') return 12;
-    if (laneId === 'lane_3_zero_shot_dual') return Math.round(4 + Math.min(dur, 30) * 0.34);
+    if (laneId === 'lane_3_zero_shot_dual') return Math.round(14 + Math.min(dur, 45) * 0.45);
     if (laneId === 'lane_4_musicgen_style') return Math.round(3.5 + Math.min(dur, 30) * 0.28);
     return 10;
   }
@@ -425,6 +431,7 @@
 
     const st = state.pretrainStatus;
     const doneCount = st && Array.isArray(st.profiles_completed) ? st.profiles_completed.length : 0;
+    const saoCount = st && Array.isArray(st.sao_lora_completed) ? st.sao_lora_completed.length : 0;
     const totalCount = st && st.profiles_total ? st.profiles_total : getTotalStyleProfilesCount();
     countEl.textContent = doneCount + ' / ' + totalCount + ' ready';
 
@@ -440,6 +447,8 @@
       btnEl.textContent = 'Starting…';
     } else if (running) {
       btnEl.textContent = 'Pre-training · ' + formatCountdownSec(getPretrainRemainingSec());
+    } else if (doneCount >= totalCount && state.modalHfToken && saoCount < totalCount) {
+      btnEl.textContent = 'Train Stable Audio LoRAs (' + (totalCount - saoCount) + ')';
     } else if (doneCount >= totalCount) {
       btnEl.textContent = 'Re-run pre-train';
     } else if (doneCount > 0) {
@@ -490,7 +499,12 @@
       text.textContent = state.modalAuthError ? 'Modal · Check key' : 'Modal · Error';
     } else if (pretraining) {
       const ptRemStr = formatCountdownSec(getPretrainRemainingSec());
-      text.textContent = 'Modal · Pre-train ' + doneCount + '/' + totalCount + ' (' + ptRemStr + ')';
+      const saoCount = st && Array.isArray(st.sao_lora_completed) ? st.sao_lora_completed.length : 0;
+      const progStr =
+        doneCount >= totalCount && saoCount < totalCount
+          ? 'SAO LoRA ' + saoCount + '/' + totalCount
+          : 'Pre-train ' + doneCount + '/' + totalCount;
+      text.textContent = 'Modal · ' + progStr + ' (' + ptRemStr + ')';
     } else if (ready) {
       text.textContent = doneCount >= totalCount ? 'Modal · ' + doneCount + '/' + totalCount + ' trained' : 'Modal · Ready';
     } else {
@@ -518,6 +532,7 @@
     const btn = document.getElementById('modalStatusBtn');
     const epInput = document.getElementById('modalEndpointInput');
     const pkInput = document.getElementById('modalPasskeyInput');
+    const hfInput = document.getElementById('modalHfTokenInput');
     const errEl = document.getElementById('modalError');
     if (!pop || !btn) return;
 
@@ -525,6 +540,9 @@
     state.pendingEvalAfterSave = Boolean(triggerEvalOnSave);
     epInput.value = state.modalEndpoint;
     pkInput.value = state.modalPasskey;
+    if (hfInput) {
+      hfInput.value = state.modalHfToken;
+    }
     if (errorMessage) {
       state.modalErrorText = errorMessage;
       errEl.textContent = errorMessage;
@@ -2711,8 +2729,14 @@
 
     const st = state.pretrainStatus;
     const doneCount = st && Array.isArray(st.profiles_completed) ? st.profiles_completed.length : 0;
+    const saoCount = st && Array.isArray(st.sao_lora_completed) ? st.sao_lora_completed.length : 0;
     const totalCount = st && st.profiles_total ? st.profiles_total : getTotalStyleProfilesCount();
-    const force = doneCount >= totalCount;
+    const incrementalSaoOnly = doneCount >= totalCount && Boolean(state.modalHfToken) && saoCount < totalCount;
+    const force = doneCount >= totalCount && !incrementalSaoOnly;
+    const reqBody = { force: force };
+    if (state.modalHfToken) {
+      reqBody.hf_token = state.modalHfToken;
+    }
 
     try {
       const res = await fetch(buildEndpointRouteUrl(state.modalEndpoint, '/pretrain'), {
@@ -2721,7 +2745,7 @@
           'Content-Type': 'application/json',
           Authorization: 'Bearer ' + state.modalPasskey,
         },
-        body: JSON.stringify({ force: force }),
+        body: JSON.stringify(reqBody),
       });
       state.pretrainSubmitting = false;
       if (res.status === 401 || res.status === 403) {
@@ -2744,7 +2768,10 @@
       }
       updateModalStatus();
       clearPretrainPoll();
-      state.pretrainPollTimerId = setTimeout(refreshPretrainStatus, 3500);
+      state.pretrainPollTimerId = setTimeout(
+        refreshPretrainStatus,
+        Math.min(3500, getPollIntervalMs() * 2)
+      );
     } catch (_) {
       state.pretrainSubmitting = false;
       openModalPopover('Could not reach Modal endpoint.', false);
@@ -3201,6 +3228,9 @@
       enabled_lanes: enabledLanes,
       reference_track: refPayload,
     };
+    if (state.modalHfToken) {
+      payload.hf_token = state.modalHfToken;
+    }
 
     if (customStyle && customStyle.clipB64) {
       payload.reference_audio_b64 = customStyle.clipB64;
@@ -4361,6 +4391,7 @@
     const modalClearBtn = document.getElementById('modalClearBtn');
     const epInput = document.getElementById('modalEndpointInput');
     const pkInput = document.getElementById('modalPasskeyInput');
+    const hfInput = document.getElementById('modalHfTokenInput');
     const laneAudioEl = document.getElementById('laneAudioPlayer');
 
     if (laneAudioEl) {
@@ -4398,6 +4429,7 @@
     function saveModalCredentials() {
       const check = validateModalUrl(epInput.value);
       const passkey = pkInput.value.trim();
+      const hfToken = hfInput ? hfInput.value.trim() : '';
       const errEl = document.getElementById('modalError');
       if (!check.ok) {
         errEl.textContent = check.error;
@@ -4411,15 +4443,40 @@
         pkInput.focus();
         return;
       }
+      if (hfToken && !/^hf_[A-Za-z0-9_-]{6,256}$/.test(hfToken)) {
+        errEl.textContent = 'HF token must start with hf_ (or leave blank).';
+        errEl.hidden = false;
+        if (hfInput) hfInput.focus();
+        return;
+      }
 
+      const prevHfToken = state.modalHfToken;
       state.modalEndpoint = check.normalized;
       state.modalPasskey = passkey;
+      state.modalHfToken = hfToken;
       state.modalErrorText = '';
       state.modalAuthError = false;
       try {
         localStorage.setItem(LS_ENDPOINT_KEY, state.modalEndpoint);
         localStorage.setItem(LS_PASSKEY_KEY, state.modalPasskey);
+        if (state.modalHfToken) {
+          localStorage.setItem(LS_HF_TOKEN_KEY, state.modalHfToken);
+        } else {
+          localStorage.removeItem(LS_HF_TOKEN_KEY);
+        }
       } catch (_) {}
+
+      if (!prevHfToken && state.modalHfToken) {
+        state.enabledLanes.add('lane_2_stable_audio_lora');
+        persistEnabledLanes();
+        if (
+          state.laneResults.lane_2_stable_audio_lora &&
+          state.laneResults.lane_2_stable_audio_lora.needs_hf_token
+        ) {
+          delete state.laneResults.lane_2_stable_audio_lora;
+        }
+        renderStage();
+      }
 
       const shouldRunGen = state.pendingGenerateAfterSave;
       const shouldRunEval = state.pendingEvalAfterSave;
@@ -4443,7 +4500,7 @@
     if (pretrainBtn) {
       pretrainBtn.addEventListener('click', triggerModalPretrain);
     }
-    [epInput, pkInput].forEach((inp) => {
+    [epInput, pkInput, hfInput].filter(Boolean).forEach((inp) => {
       inp.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
           e.preventDefault();
@@ -4468,6 +4525,7 @@
       state.stageNoteText = '';
       state.modalEndpoint = '';
       state.modalPasskey = '';
+      state.modalHfToken = '';
       state.modalErrorText = '';
       state.modalAuthError = false;
       state.pretrainStatus = null;
@@ -4476,6 +4534,7 @@
       try {
         localStorage.removeItem(LS_ENDPOINT_KEY);
         localStorage.removeItem(LS_PASSKEY_KEY);
+        localStorage.removeItem(LS_HF_TOKEN_KEY);
       } catch (_) {}
       closeRecentMenu();
       closeEvalRecentMenu();

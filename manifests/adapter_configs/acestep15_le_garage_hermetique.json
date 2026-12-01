@@ -1,0 +1,35 @@
+{
+  "adapter_id": "acestep15_le_garage_hermetique",
+  "engine": "ace_step_1_5",
+  "engine_label": "ACE-Step 1.5 (SFT)",
+  "slice_id": "le_garage_hermetique",
+  "slice_name": "Le Garage Hermétique",
+  "track_count": 8,
+  "duration_sec": 1699.78,
+  "duration_label": "28:20",
+  "lossless_summary": "8 / 8 lossless (.flac)",
+  "track_ids": [
+    "le_garage_1",
+    "le_garage_2",
+    "le_garage_3",
+    "le_garage_4",
+    "le_garage_5",
+    "le_garage_6",
+    "le_garage_7",
+    "le_garage_8"
+  ],
+  "sample_rate_hz": 48000,
+  "window_sec": 25,
+  "lora": {
+    "type": "lokr",
+    "rank_dim": 32,
+    "alpha": 32,
+    "learning_rate": 0.0001,
+    "max_steps": 350,
+    "random_crop": true,
+    "section_aware_captions": false
+  },
+  "supported_targets": [
+    "modal"
+  ]
+}

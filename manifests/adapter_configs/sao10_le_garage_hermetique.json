@@ -1,0 +1,35 @@
+{
+  "adapter_id": "sao10_le_garage_hermetique",
+  "engine": "stable_audio_open_1_0",
+  "engine_label": "Stable Audio Open 1.0",
+  "slice_id": "le_garage_hermetique",
+  "slice_name": "Le Garage Hermétique",
+  "track_count": 8,
+  "duration_sec": 1699.78,
+  "duration_label": "28:20",
+  "lossless_summary": "8 / 8 lossless (.flac)",
+  "track_ids": [
+    "le_garage_1",
+    "le_garage_2",
+    "le_garage_3",
+    "le_garage_4",
+    "le_garage_5",
+    "le_garage_6",
+    "le_garage_7",
+    "le_garage_8"
+  ],
+  "sample_rate_hz": 44100,
+  "window_sec": 25,
+  "lora": {
+    "type": "lora",
+    "rank_dim": 32,
+    "alpha": 32,
+    "learning_rate": 0.0001,
+    "max_steps": 500,
+    "random_crop": true,
+    "section_aware_captions": false
+  },
+  "supported_targets": [
+    "modal"
+  ]
+}

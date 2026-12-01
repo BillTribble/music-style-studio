@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Personal style studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./gm3-color-tokens.css">
+  <link rel="stylesheet" href="./styles.css">
+  <script>
+    (function () {
+      var saved = '';
+      try { saved = localStorage.getItem('studio_theme_mode') || 'auto'; } catch (_) { saved = 'auto'; }
+      var dark = saved === 'dark' || (saved === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    })();
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <h1 class="brand-title">Personal style studio</h1>
+      <div class="topbar-actions">
+        <div class="modal-anchor">
+          <button type="button" class="backend-status" id="modalStatusBtn" aria-haspopup="dialog" aria-expanded="false">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="modalStatusText">Modal · Setup</span>
+          </button>
+          <div class="modal-popover" id="modalPopover" role="dialog" aria-labelledby="modalPopoverTitle" hidden>
+            <h2 class="popover-title" id="modalPopoverTitle">Modal</h2>
+            <div>
+              <label class="field-label" for="modalEndpointInput">Endpoint URL</label>
+              <input type="url" id="modalEndpointInput" class="text-input" placeholder="https://…modal.run" autocomplete="off" spellcheck="false">
+            </div>
+            <div>
+              <label class="field-label" for="modalPasskeyInput">Passkey</label>
+              <input type="password" id="modalPasskeyInput" class="text-input" placeholder="Passkey" autocomplete="current-password">
+            </div>
+            <p class="modal-error" id="modalError" role="alert" hidden></p>
+            <div class="popover-actions">
+              <button type="button" class="tonal-btn" id="modalClearBtn" hidden>Disconnect</button>
+              <button type="button" class="primary-btn popover-save-btn" id="modalSaveBtn">Save</button>
+            </div>
+          </div>
+        </div>
+        <button type="button" class="tonal-btn" id="blindToggleBtn" aria-pressed="false">Blind shuffle</button>
+        <button type="button" class="tonal-btn" id="theme-toggle-btn" data-theme-mode="auto" aria-label="Theme: Auto">Theme</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="control-rail" aria-label="Studio controls">
+        <section class="panel-card">
+          <h2 class="section-title">Style</h2>
+          <div class="profile-list" id="profileList" role="radiogroup" aria-label="Style profile"></div>
+        </section>
+
+        <section class="panel-card">
+          <h2 class="section-title">Prompt</h2>
+
+          <div class="segmented-switch" role="tablist" aria-label="Input mode">
+            <button type="button" role="tab" aria-selected="true" class="seg-btn active" id="modePromptOnlyBtn">Prompt</button>
+            <button type="button" role="tab" aria-selected="false" class="seg-btn" id="modeRefTrackBtn">Reference track</button>
+          </div>
+
+          <div id="refPickerPanel" class="ref-picker-panel" hidden>
+            <div class="album-filter-row" id="albumFilterRow" aria-label="Albums"></div>
+            <input type="search" id="trackSearchInput" class="text-input" aria-label="Search tracks" placeholder="Search tracks…">
+            <div class="track-list" id="trackList" role="listbox" aria-label="Released tracks"></div>
+            <div class="selected-ref-bar" id="selectedRefBar" hidden>
+              <div class="selected-ref-top">
+                <span class="selected-ref-title" id="selectedRefTitle"></span>
+                <div class="selected-ref-actions">
+                  <span class="num-readout selected-ref-window" id="windowReadout">0:40 – 1:00</span>
+                  <button type="button" class="tonal-btn small-btn" id="previewPlayBtn">Preview</button>
+                </div>
+              </div>
+              <div class="waveform-strip" id="waveformStrip" aria-hidden="true"></div>
+              <input type="range" id="windowStartRange" min="0" max="180" value="40" class="slider-input" aria-label="Excerpt start">
+              <audio id="refAudioPlayer" preload="none"></audio>
+            </div>
+          </div>
+
+          <textarea id="promptInput" class="prompt-textarea" rows="3" aria-label="Prompt">Chopped dusty breakbeats, kinetic rubbery bassline, vintage 60s cinema dialogue textures, psychedelic tape delay throws</textarea>
+
+          <div class="preset-chip-row" id="promptPresetRow" aria-label="Vibe presets"></div>
+
+          <div class="param-grid">
+            <div>
+              <label class="field-label" for="bpmInput">BPM</label>
+              <input type="number" id="bpmInput" class="text-input num-readout" value="128" min="55" max="185">
+            </div>
+            <div>
+              <label class="field-label" for="durationSelect">Length</label>
+              <select id="durationSelect" class="text-input num-readout">
+                <option value="30">30s</option>
+                <option value="45" selected>45s</option>
+                <option value="120">2m</option>
+              </select>
+            </div>
+          </div>
+
+          <button type="button" class="primary-btn" id="generateAllBtn">Generate</button>
+        </section>
+      </aside>
+
+      <section class="audition-stage" aria-label="Audition engines">
+        <div class="lanes-grid" id="lanesGrid"></div>
+        <audio id="laneAudioPlayer" preload="none"></audio>
+      </section>
+    </main>
+  </div>
+  <script src="./app.js"></script>
+</body>
+</html>
+

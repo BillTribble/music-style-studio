@@ -1,0 +1,33 @@
+{
+  "adapter_id": "sao10_spirit_guides",
+  "engine": "stable_audio_open_1_0",
+  "engine_label": "Stable Audio Open 1.0",
+  "slice_id": "spirit_guides",
+  "slice_name": "Spirit Guides",
+  "track_count": 6,
+  "duration_sec": 2357.69,
+  "duration_label": "39:18",
+  "lossless_summary": "6 / 6 lossless (.wav)",
+  "track_ids": [
+    "spirit_guides_1",
+    "spirit_guides_2",
+    "spirit_guides_3",
+    "spirit_guides_4",
+    "spirit_guides_5",
+    "spirit_guides_6"
+  ],
+  "sample_rate_hz": 44100,
+  "window_sec": 25,
+  "lora": {
+    "type": "lora",
+    "rank_dim": 32,
+    "alpha": 32,
+    "learning_rate": 0.0001,
+    "max_steps": 500,
+    "random_crop": true,
+    "section_aware_captions": false
+  },
+  "supported_targets": [
+    "modal"
+  ]
+}

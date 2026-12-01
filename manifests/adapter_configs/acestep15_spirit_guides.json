@@ -1,0 +1,33 @@
+{
+  "adapter_id": "acestep15_spirit_guides",
+  "engine": "ace_step_1_5",
+  "engine_label": "ACE-Step 1.5 (SFT)",
+  "slice_id": "spirit_guides",
+  "slice_name": "Spirit Guides",
+  "track_count": 6,
+  "duration_sec": 2357.69,
+  "duration_label": "39:18",
+  "lossless_summary": "6 / 6 lossless (.wav)",
+  "track_ids": [
+    "spirit_guides_1",
+    "spirit_guides_2",
+    "spirit_guides_3",
+    "spirit_guides_4",
+    "spirit_guides_5",
+    "spirit_guides_6"
+  ],
+  "sample_rate_hz": 48000,
+  "window_sec": 25,
+  "lora": {
+    "type": "lokr",
+    "rank_dim": 32,
+    "alpha": 32,
+    "learning_rate": 0.0001,
+    "max_steps": 350,
+    "random_crop": true,
+    "section_aware_captions": false
+  },
+  "supported_targets": [
+    "modal"
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "adapter_id": "sao10_latest_core_mix",
+  "engine": "stable_audio_open_1_0",
+  "engine_label": "Stable Audio Open 1.0",
+  "slice_id": "latest_core_mix",
+  "slice_name": "Latest Core Mix",
+  "track_count": 13,
+  "duration_sec": 6456.7,
+  "duration_label": "107:37",
+  "lossless_summary": "13 / 13 lossless (.flac / .wav)",
+  "track_ids": [
+    "flowing_wave_27",
+    "spirit_guides_1",
+    "spirit_guides_2",
+    "spirit_guides_3",
+    "spirit_guides_4",
+    "spirit_guides_5",
+    "spirit_guides_6",
+    "lucid_crystal_1",
+    "lucid_crystal_2",
+    "lucid_crystal_3",
+    "lucid_crystal_4",
+    "sketches_2026_1",
+    "ecstatic_wave_4"
+  ],
+  "sample_rate_hz": 44100,
+  "window_sec": 25,
+  "lora": {
+    "type": "lora",
+    "rank_dim": 32,
+    "alpha": 32,
+    "learning_rate": 0.0001,
+    "max_steps": 600,
+    "random_crop": true,
+    "section_aware_captions": false
+  },
+  "supported_targets": [
+    "modal"
+  ]
+}

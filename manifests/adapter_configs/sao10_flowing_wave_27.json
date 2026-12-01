@@ -1,0 +1,28 @@
+{
+  "adapter_id": "sao10_flowing_wave_27",
+  "engine": "stable_audio_open_1_0",
+  "engine_label": "Stable Audio Open 1.0",
+  "slice_id": "flowing_wave_27",
+  "slice_name": "Flowing Wave 27",
+  "track_count": 1,
+  "duration_sec": 2123.7,
+  "duration_label": "35:24",
+  "lossless_summary": "1 / 1 lossless (.flac, 44.1 kHz / 16-bit)",
+  "track_ids": [
+    "flowing_wave_27"
+  ],
+  "sample_rate_hz": 44100,
+  "window_sec": 24,
+  "lora": {
+    "type": "lora",
+    "rank_dim": 12,
+    "alpha": 12,
+    "learning_rate": 8e-05,
+    "max_steps": 300,
+    "random_crop": true,
+    "section_aware_captions": true
+  },
+  "supported_targets": [
+    "modal"
+  ]
+}

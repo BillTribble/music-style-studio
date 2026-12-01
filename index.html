@@ -31,7 +31,13 @@
 <body>
   <div class="app-shell">
     <header class="topbar">
-      <h1 class="brand-title">Personal style studio</h1>
+      <div class="topbar-brand-group">
+        <h1 class="brand-title">Personal style studio</h1>
+        <div class="segmented-switch top-view-switch" role="tablist" aria-label="Workspace view">
+          <button type="button" role="tab" aria-selected="true" class="seg-btn active" id="viewAuditionBtn">Audition</button>
+          <button type="button" role="tab" aria-selected="false" class="seg-btn" id="viewEvalBtn">Eval suite</button>
+        </div>
+      </div>
       <div class="topbar-actions">
         <div class="modal-anchor">
           <button type="button" class="backend-status" id="modalStatusBtn" aria-haspopup="dialog" aria-expanded="false">
@@ -52,9 +58,9 @@
             <div class="pretrain-box" id="pretrainSection" hidden>
               <div class="pretrain-row">
                 <span class="pretrain-title">Style adapters</span>
-                <span class="pretrain-count num-readout" id="pretrainCountBadge">0 / 5</span>
+                <span class="pretrain-count num-readout" id="pretrainCountBadge">0 / 6</span>
               </div>
-              <p class="pretrain-detail" id="pretrainDetailText">Train once across all 52 Music Map tracks onto your Modal Volume.</p>
+              <p class="pretrain-detail" id="pretrainDetailText">0 / 6 style profiles ready.</p>
               <button type="button" class="tonal-btn pretrain-btn" id="pretrainTriggerBtn">Pre-train profiles</button>
             </div>
             <div class="popover-actions">
@@ -71,7 +77,8 @@
       </div>
     </header>
 
-    <main class="workspace">
+    <main class="main-canvas">
+      <div class="workspace" id="auditionWorkspace">
       <aside class="control-rail" aria-label="Studio controls">
         <section class="panel-card">
           <div class="card-header-row">
@@ -150,8 +157,8 @@
             <div>
               <label class="field-label" for="durationSelect">Length</label>
               <select id="durationSelect" class="text-input num-readout">
-                <option value="30">30s</option>
-                <option value="45" selected>45s</option>
+                <option value="30" selected>30s</option>
+                <option value="45">45s</option>
                 <option value="120">2m</option>
               </select>
             </div>
@@ -184,6 +191,73 @@
         </div>
         <div class="lanes-grid" id="lanesGrid"></div>
         <audio id="laneAudioPlayer" preload="none"></audio>
+      </section>
+      </div>
+
+      <section class="eval-stage" id="evalSuiteView" aria-label="ACE-Step evaluation suite" hidden>
+        <div class="panel-card eval-panel-card">
+          <div class="stage-header eval-header-row">
+            <div class="stage-heading-group">
+              <h2 class="section-title">ACE-Step 30s eval</h2>
+              <span class="stage-status-note num-readout" id="evalStatusNote">21 clips · 3 sweeps</span>
+            </div>
+            <div class="stage-actions">
+              <div class="recent-dropdown-anchor" id="evalRecentAnchor" hidden>
+                <button type="button" class="tonal-btn stage-action-btn" id="evalRecentBtn" aria-haspopup="menu" aria-expanded="false">
+                  <span id="evalRecentLabel">Recent evals</span>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <div class="recent-runs-menu" id="evalRecentMenu" role="menu" aria-label="Recent eval suites" hidden></div>
+              </div>
+              <button type="button" class="tonal-btn stage-action-btn" id="evalDownloadZipBtn" disabled>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+                <span id="evalDownloadZipLabel">Download (.zip)</span>
+              </button>
+              <button type="button" class="primary-btn eval-run-btn" id="runEvalSuiteBtn">Run 30s eval</button>
+            </div>
+          </div>
+
+          <div class="eval-filter-bar">
+            <div class="eval-curation-pills" role="group" aria-label="Filter clips">
+              <button type="button" class="tonal-btn small-btn active" id="evalFilterActiveBtn" data-eval-view="active">Active</button>
+              <button type="button" class="tonal-btn small-btn" id="evalFilterStarredBtn" data-eval-view="starred">Starred</button>
+              <button type="button" class="tonal-btn small-btn" id="evalFilterAllBtn" data-eval-view="all">All</button>
+            </div>
+            <div class="eval-select-group">
+              <select id="evalSweepFilterSelect" class="text-input eval-filter-select" aria-label="Filter by sweep">
+                <option value="all">All sweeps</option>
+                <option value="flowing_wave_prompt">Flowing Wave · Prompt</option>
+                <option value="flowing_wave_ref">Flowing Wave · + Ref</option>
+                <option value="matched_style_prompt">Matched prompt</option>
+              </select>
+              <select id="evalStyleFilterSelect" class="text-input eval-filter-select" aria-label="Filter by style">
+                <option value="all">All styles</option>
+              </select>
+              <select id="evalRefFilterSelect" class="text-input eval-filter-select" aria-label="Filter by reference">
+                <option value="all">Any reference</option>
+                <option value="none">Prompt only</option>
+                <option value="flowing_wave_27">Flowing Wave 27 ref</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="eval-table-wrap" id="evalTableWrap">
+            <table class="eval-table" aria-label="ACE-Step evaluation clips">
+              <thead>
+                <tr>
+                  <th scope="col" class="col-play">Clip</th>
+                  <th scope="col" class="col-sweep">Sweep</th>
+                  <th scope="col" class="col-style">Style</th>
+                  <th scope="col" class="col-ref">Reference</th>
+                  <th scope="col" class="col-prompt">Prompt</th>
+                  <th scope="col" class="col-actions">Keep</th>
+                </tr>
+              </thead>
+              <tbody id="evalTableBody"></tbody>
+            </table>
+          </div>
+          <audio id="evalAudioPlayer" preload="none"></audio>
+        </div>
       </section>
     </main>
     <div class="style-info-popover" id="styleInfoPopover" role="tooltip" hidden></div>

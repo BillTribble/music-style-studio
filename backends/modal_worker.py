@@ -57,11 +57,14 @@ VOLUME_NAME = "personal-style-studio-models"
 
 SLUG_RE = re.compile(r"^[a-zA-Z0-9_-]{1,80}$")
 JOB_ID_RE = re.compile(r"^gen_[a-z0-9_]{10,48}$")
+EVAL_ID_RE = re.compile(r"^eval_[a-z0-9_]{10,48}$")
 RENDER_FILE_RE = re.compile(r"^[a-zA-Z0-9._-]{3,120}\.(mp3|wav|json)$")
 MAX_REF_AUDIO_B64_CHARS = 16_000_000  # ~12 MiB decoded audio ceiling
 GENERATE_JOB_TTL_SEC = 3600  # Clean up finished/old job files older than 1 hour
 GENERATE_JOB_STALE_SEC = 1320  # 22m ceiling (> 20m GPU worker timeout)
+EVAL_JOB_STALE_SEC = 2100  # 35m ceiling (> 30m eval worker timeout)
 MAX_RENDER_BUNDLES = 25  # Keep last 25 render folders in `/models/renders/`
+MAX_EVAL_BUNDLES = 15  # Keep last 15 eval suites in `/models/evals/`
 
 LANE_FILE_SLUGS = {
     "lane_1_acestep_lora": "01_ace_step",
@@ -97,16 +100,33 @@ DEFAULT_CORS_ORIGIN_REGEX = (
 LANE_DEFS = [
     {"lane_id": "lane_1_acestep_lora", "title": "ACE-Step 1.5", "max_duration_sec": 600, "root_hz": 146.83},
     {"lane_id": "lane_2_stable_audio_lora", "title": "Stable Audio Open", "max_duration_sec": 47, "root_hz": 164.81},
-    {"lane_id": "lane_3_zero_shot_dual", "title": "HeartMuLa", "max_duration_sec": 240, "root_hz": 196.00},
+    {"lane_id": "lane_3_zero_shot_dual", "title": "MusicGen Melody (Zero-shot)", "max_duration_sec": 240, "root_hz": 196.00},
     {"lane_id": "lane_4_musicgen_style", "title": "MusicGen-Style", "max_duration_sec": 30, "root_hz": 220.00},
 ]
 
 PROFILE_ORDER = [
     "psychedailies",
     "flowing_wave_27",
+    "lucid_crystal_temple",
     "spirit_guides",
     "latest_core_mix",
     "le_garage_hermetique",
+]
+
+EVAL_STYLE_ORDER = [
+    "flowing_wave_27",
+    "lucid_crystal_temple",
+    "spirit_guides",
+    "le_garage_hermetique",
+    "psychedailies",
+    "latest_core_mix",
+    "none_base",
+]
+
+EVAL_SWEEP_DEFS = [
+    {"id": "flowing_wave_prompt", "label": "Flowing Wave · Prompt", "short_slug": "fw_prompt"},
+    {"id": "flowing_wave_ref", "label": "Flowing Wave · + Ref", "short_slug": "fw_ref"},
+    {"id": "matched_style_prompt", "label": "Matched prompt", "short_slug": "matched"},
 ]
 
 _MODEL_RAM_CACHE: Dict[str, Any] = {}
@@ -195,9 +215,9 @@ def sanitize_generation_request(payload: dict) -> dict:
     except (TypeError, ValueError):
         bpm = 120
     try:
-        duration_sec = max(10, min(600, int(round(float(payload.get("duration_sec", 45))))))
+        duration_sec = max(10, min(600, int(round(float(payload.get("duration_sec", 30))))))
     except (TypeError, ValueError):
-        duration_sec = 45
+        duration_sec = 30
 
     ref = payload.get("reference_track")
     clean_ref = None
@@ -243,17 +263,42 @@ def sanitize_generation_request(payload: dict) -> dict:
             clean_mime = str(payload.get("reference_audio_mime") or inferred_mime or "audio/mpeg").strip()[:80]
             clean_name = str(payload.get("reference_audio_name") or "").strip()[:180]
 
+    all_lane_ids = [d["lane_id"] for d in LANE_DEFS]
+    raw_enabled = payload.get("enabled_lanes")
+    if isinstance(raw_enabled, list):
+        wanted = {str(x or "").strip() for x in raw_enabled}
+        enabled_lanes = [lid for lid in all_lane_ids if lid in wanted]
+        if not enabled_lanes:
+            enabled_lanes = ["lane_1_acestep_lora"]
+    else:
+        enabled_lanes = list(all_lane_ids)
+
     return {
         "slice_id": slice_id,
         "input_mode": input_mode,
         "prompt": prompt,
         "bpm": bpm,
         "duration_sec": duration_sec,
+        "enabled_lanes": enabled_lanes,
         "reference_track": clean_ref,
         "reference_audio_b64": clean_b64,
         "reference_audio_mime": clean_mime,
         "reference_audio_name": clean_name,
     }
+
+
+def estimate_lane_seconds(lane_id: str, duration_sec: int, hf_token_set: Optional[bool] = None) -> float:
+    has_hf = bool((os.environ.get("HF_TOKEN") or "").strip()) if hf_token_set is None else bool(hf_token_set)
+    dur = max(10, int(duration_sec or 45))
+    if lane_id == "lane_1_acestep_lora":
+        return round(6.0 + min(dur, 600) * 0.16, 1)
+    if lane_id == "lane_2_stable_audio_lora":
+        return 12.0 if has_hf else 0.5
+    if lane_id == "lane_3_zero_shot_dual":
+        return round(4.0 + min(dur, 30) * 0.34, 1)
+    if lane_id == "lane_4_musicgen_style":
+        return round(3.5 + min(dur, 30) * 0.28, 1)
+    return 10.0
 
 
 def load_manifest() -> dict:
@@ -450,15 +495,17 @@ def persist_render_bundle(
         lid = str(item["lane_id"])
         slug = LANE_FILE_SLUGS.get(lid, f"0{idx}_{safe_slug(lid, 'lane')}")
         audio_uri = str(item.get("audio_url") or "")
-        ext = ".wav" if audio_uri.startswith("data:audio/wav") or audio_uri.startswith("data:audio/x-wav") else ".mp3"
-        fname = f"{sid}_{slug}{ext}"
-        fpath = rdir / fname
-        if audio_uri and not fpath.exists():
-            raw_bytes, _ = _strip_data_uri_b64(audio_uri)
-            if raw_bytes:
-                tmp_audio = rdir / f".{fname}.tmp.{os.getpid()}.{threading.get_ident()}"
-                tmp_audio.write_bytes(raw_bytes)
-                os.replace(tmp_audio, fpath)
+        fname = ""
+        if audio_uri:
+            ext = ".wav" if audio_uri.startswith("data:audio/wav") or audio_uri.startswith("data:audio/x-wav") else ".mp3"
+            fname = f"{sid}_{slug}{ext}"
+            fpath = rdir / fname
+            if not fpath.exists():
+                raw_bytes, _ = _strip_data_uri_b64(audio_uri)
+                if raw_bytes:
+                    tmp_audio = rdir / f".{fname}.tmp.{os.getpid()}.{threading.get_ident()}"
+                    tmp_audio.write_bytes(raw_bytes)
+                    os.replace(tmp_audio, fpath)
         lane_copy["file_name"] = fname
         lane_copy["render_dir"] = rdir.name
         enriched_lanes.append(lane_copy)
@@ -468,8 +515,11 @@ def persist_render_bundle(
             "duration_sec": lane_copy.get("duration_sec", 0),
             "pretrained_lora": bool(lane_copy.get("pretrained_lora")),
             "file_name": fname,
+            "needs_hf_token": bool(lane_copy.get("needs_hf_token")),
+            "notice": str(lane_copy.get("notice") or ""),
         })
 
+    enabled_lanes = list(clean_req.get("enabled_lanes") or [d["lane_id"] for d in LANE_DEFS])
     meta_payload = {
         "ok": status != "error",
         "job_id": job_id.strip(),
@@ -477,7 +527,8 @@ def persist_render_bundle(
         "status": status,
         "stage": stage,
         "lanes_completed": len(meta_lanes),
-        "lanes_total": len(LANE_DEFS),
+        "lanes_total": len(enabled_lanes),
+        "enabled_lanes": enabled_lanes,
         "created_at": created_at,
         "updated_at": updated_at,
         "updated_epoch": updated_epoch,
@@ -511,6 +562,19 @@ def _hydrate_job_from_render_dir(rdir: Path) -> Optional[dict]:
     hydrated_lanes: List[dict] = []
     for lm in meta.get("lanes") or []:
         fname = str(lm.get("file_name") or "")
+        if not fname and (lm.get("needs_hf_token") or lm.get("notice")):
+            hydrated_lanes.append({
+                "lane_id": lm.get("lane_id"),
+                "title": lm.get("title"),
+                "duration_sec": 0,
+                "pretrained_lora": False,
+                "file_name": "",
+                "render_dir": rdir.name,
+                "audio_url": None,
+                "needs_hf_token": bool(lm.get("needs_hf_token")),
+                "notice": str(lm.get("notice") or ""),
+            })
+            continue
         if not RENDER_FILE_RE.match(fname):
             continue
         fpath = rdir / fname
@@ -724,6 +788,19 @@ def write_generate_job_status(
             root=base,
         )
 
+    enabled_lanes = list(clean_req.get("enabled_lanes") or [d["lane_id"] for d in LANE_DEFS])
+    dur_req = int(clean_req.get("duration_sec", 45) or 45)
+    done_ids = {str(x.get("lane_id") or "") for x in lanes_list if isinstance(x, dict)}
+    est_total = round(7.0 + sum(estimate_lane_seconds(lid, dur_req) for lid in enabled_lanes), 1)
+    if status in ("ready", "error"):
+        est_rem = 0.0
+    else:
+        wake_pad = 7.0 if status == "queued" else 0.0
+        est_rem = round(
+            wake_pad + sum(estimate_lane_seconds(lid, dur_req) for lid in enabled_lanes if lid not in done_ids),
+            1,
+        )
+
     payload = {
         "ok": status != "error",
         "async_job": True,
@@ -733,7 +810,10 @@ def write_generate_job_status(
         "stage": stage,
         "active_lane_id": active_lane_id,
         "lanes_completed": len(lanes_list),
-        "lanes_total": len(LANE_DEFS),
+        "lanes_total": len(enabled_lanes),
+        "enabled_lanes": enabled_lanes,
+        "estimated_total_sec": est_total,
+        "estimated_remaining_sec": est_rem,
         "created_at": effective_created,
         "updated_at": now_iso,
         "updated_epoch": now_epoch,
@@ -742,7 +822,7 @@ def write_generate_job_status(
         "slice_id": sid,
         "prompt": clean_req.get("prompt", ""),
         "bpm": clean_req.get("bpm", 120),
-        "duration_sec": clean_req.get("duration_sec", 45),
+        "duration_sec": dur_req,
         "pretrained": pretrained_flag,
         "profiles_ready": ready_list,
         "lanes": lanes_list,
@@ -757,18 +837,31 @@ def write_generate_job_status(
     return payload
 
 
+def is_profile_pretrained(base: Path, pid: str) -> bool:
+    pdir = base / "profiles" / pid
+    has_artifacts = (
+        (pdir / "style_bank.pt").exists()
+        and (pdir / "ace_step_lora" / "pytorch_lora_weights.safetensors").exists()
+        and (pdir / "musicgen_lora" / "adapter_config.json").exists()
+    )
+    if has_artifacts:
+        return True
+    meta_path = pdir / "profile_meta.json"
+    if meta_path.exists() and os.environ.get("STUDIO_SYNTH_FALLBACK") == "1":
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            return bool(meta.get("ready"))
+        except Exception:
+            return False
+    return False
+
+
 def list_ready_profiles(root: Optional[Path] = None) -> List[str]:
-    base = (root or models_root()) / "profiles"
+    base = root or models_root()
     ready: List[str] = []
     for pid in PROFILE_ORDER:
-        meta_path = base / pid / "profile_meta.json"
-        if meta_path.exists():
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                if meta.get("ready"):
-                    ready.append(pid)
-            except Exception:
-                continue
+        if is_profile_pretrained(base, pid):
+            ready.append(pid)
     return ready
 
 
@@ -778,23 +871,22 @@ def read_pretrain_status(root: Optional[Path] = None) -> dict:
     ready = list_ready_profiles(base)
     tracks_dir = base / "tracks"
     ingested_count = len(list(tracks_dir.glob("*.wav"))) if tracks_dir.exists() else 0
+    total_profiles = len(PROFILE_ORDER)
+    missing_count = max(0, total_profiles - len(ready))
 
     default_status = {
-        "state": "ready" if len(ready) >= len(PROFILE_ORDER) else "idle",
-        "phase": "complete" if len(ready) >= len(PROFILE_ORDER) else "idle",
+        "state": "ready" if missing_count == 0 else "idle",
+        "phase": "complete" if missing_count == 0 else "idle",
         "started_at": None,
         "updated_at": utc_now_iso(),
         "updated_epoch": 0.0,
         "tracks_ingested": ingested_count,
         "tracks_total": 52,
         "profiles_completed": ready,
-        "profiles_total": len(PROFILE_ORDER),
+        "profiles_total": total_profiles,
         "active_profile": None,
-        "detail": (
-            f"{len(ready)}/{len(PROFILE_ORDER)} style profiles pre-trained and ready."
-            if ready
-            else "0/5 style profiles trained yet. Click Pre-train profiles to train once on Modal."
-        ),
+        "estimated_remaining_sec": 0 if missing_count == 0 else missing_count * 115,
+        "detail": f"{len(ready)} / {total_profiles} style profiles ready.",
         "error": None,
     }
     if not status_path.exists():
@@ -806,11 +898,22 @@ def read_pretrain_status(root: Optional[Path] = None) -> dict:
 
     merged = dict(default_status)
     merged.update(saved)
-    merged["profiles_completed"] = ready if len(ready) > len(merged.get("profiles_completed") or []) else (merged.get("profiles_completed") or ready)
+    merged["profiles_total"] = total_profiles
+    merged["profiles_completed"] = ready
     merged["tracks_ingested"] = max(int(merged.get("tracks_ingested") or 0), ingested_count)
-    if len(merged["profiles_completed"]) >= len(PROFILE_ORDER) and merged.get("state") not in ("running", "queued"):
+    is_live = merged.get("state") in ("running", "queued")
+    if len(ready) >= total_profiles and not is_live:
         merged["state"] = "ready"
         merged["phase"] = "complete"
+        merged["estimated_remaining_sec"] = 0
+        merged["detail"] = f"{len(ready)} / {total_profiles} style profiles ready."
+    elif len(ready) < total_profiles and merged.get("state") == "ready":
+        merged["state"] = "idle"
+        merged["phase"] = "partial"
+        merged["estimated_remaining_sec"] = missing_count * 115
+        merged["detail"] = f"{len(ready)} / {total_profiles} style profiles ready."
+    elif not is_live:
+        merged["estimated_remaining_sec"] = missing_count * 115
     return merged
 
 
@@ -823,6 +926,7 @@ def write_pretrain_status(
     tracks_ingested: Optional[int] = None,
     tracks_total: int = 52,
     started_at: Optional[str] = None,
+    estimated_remaining_sec: Optional[float] = None,
     error: Optional[str] = None,
     root: Optional[Path] = None,
     volume: Any = None,
@@ -830,6 +934,18 @@ def write_pretrain_status(
     base = root or models_root()
     prev = read_pretrain_status(base)
     ready = list_ready_profiles(base)
+    total_profiles = len(PROFILE_ORDER)
+    missing_count = max(0, total_profiles - len(ready))
+    if estimated_remaining_sec is None:
+        if state in ("ready", "error"):
+            est_rem = 0.0
+        elif state == "queued":
+            est_rem = float(max(1, missing_count) * 115 + 8)
+        else:
+            phase_rem = 95.0 if phase == "clap_bank" else (70.0 if phase == "ace_step_lora" else 35.0)
+            est_rem = float(max(0, missing_count - 1) * 115 + phase_rem)
+    else:
+        est_rem = max(0.0, round(float(estimated_remaining_sec), 1))
     now_iso = utc_now_iso()
     payload = {
         "state": state,
@@ -840,8 +956,9 @@ def write_pretrain_status(
         "tracks_ingested": tracks_ingested if tracks_ingested is not None else prev.get("tracks_ingested", 0),
         "tracks_total": tracks_total,
         "profiles_completed": ready,
-        "profiles_total": len(PROFILE_ORDER),
+        "profiles_total": total_profiles,
         "active_profile": active_profile,
+        "estimated_remaining_sec": round(est_rem, 1),
         "detail": detail,
         "error": error,
     }
@@ -1574,28 +1691,40 @@ def execute_pretrain_pipeline(
         ]
 
         results = {}
-        for idx, sl in enumerate(slices, start=1):
+        pending_slices = [
+            s for s in slices
+            if force or not is_profile_pretrained(base, s["id"])
+        ]
+        for s in slices:
+            sid = s["id"]
+            if not force and is_profile_pretrained(base, sid):
+                meta_file = base / "profiles" / sid / "profile_meta.json"
+                existing_meta = {"slice_id": sid, "slice_name": s["name"], "ready": True}
+                if meta_file.exists():
+                    try:
+                        existing_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    except Exception:
+                        pass
+                else:
+                    atomic_write_json(meta_file, existing_meta)
+                results[sid] = existing_meta
+
+        for run_idx, sl in enumerate(pending_slices, start=1):
             sid = sl["id"]
             sname = sl["name"]
             pdir = base / "profiles" / sid
             meta_file = pdir / "profile_meta.json"
-            if meta_file.exists() and not force:
-                try:
-                    existing_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                    if existing_meta.get("ready"):
-                        results[sid] = existing_meta
-                        continue
-                except Exception:
-                    pass
+            rem_after_this = max(0, len(pending_slices) - run_idx) * 115.0
 
             pdir.mkdir(parents=True, exist_ok=True)
             write_pretrain_status(
                 "running",
                 "clap_bank",
-                f"[{idx}/{len(slices)}] Extracting CLAP style embeddings & medoid stem for {sname}…",
+                f"Extracting CLAP bank for {sname} ({run_idx}/{len(pending_slices)})…",
                 active_profile=sid,
                 tracks_ingested=len(track_wavs),
                 started_at=started_at,
+                estimated_remaining_sec=rem_after_this + 105.0,
                 root=base,
                 volume=volume,
             )
@@ -1605,14 +1734,16 @@ def execute_pretrain_pipeline(
 
             clap_info = extract_clap_style_bank(sl, windows, pdir, device=device)
 
-            def _ace_cb(step: int, total_steps: int, loss_val: float) -> None:
+            def _ace_cb(step: int, total_steps: int, loss_val: float, _rem_after: float = rem_after_this) -> None:
+                frac_left = max(0.0, 1.0 - (float(step) / float(max(1, total_steps))))
                 write_pretrain_status(
                     "running",
                     "ace_step_lora",
-                    f"[{idx}/{len(slices)}] Training ACE-Step LoRA on {sname} (step {step}/{total_steps}, loss {loss_val:.4f})…",
+                    f"Training ACE-Step LoRA on {sname} ({step}/{total_steps})…",
                     active_profile=sid,
                     tracks_ingested=len(track_wavs),
                     started_at=started_at,
+                    estimated_remaining_sec=_rem_after + 45.0 + 55.0 * frac_left,
                     root=base,
                     volume=volume,
                 )
@@ -1621,14 +1752,16 @@ def execute_pretrain_pipeline(
                 sl, windows, pdir, device=device, steps_scale=steps_scale, status_cb=_ace_cb
             )
 
-            def _mg_cb(step: int, total_steps: int, loss_val: float) -> None:
+            def _mg_cb(step: int, total_steps: int, loss_val: float, _rem_after: float = rem_after_this) -> None:
+                frac_left = max(0.0, 1.0 - (float(step) / float(max(1, total_steps))))
                 write_pretrain_status(
                     "running",
                     "musicgen_lora",
-                    f"[{idx}/{len(slices)}] Training MusicGen LoRA on {sname} (step {step}/{total_steps}, loss {loss_val:.4f})…",
+                    f"Training MusicGen LoRA on {sname} ({step}/{total_steps})…",
                     active_profile=sid,
                     tracks_ingested=len(track_wavs),
                     started_at=started_at,
+                    estimated_remaining_sec=_rem_after + 45.0 * frac_left,
                     root=base,
                     volume=volume,
                 )
@@ -1656,10 +1789,11 @@ def execute_pretrain_pipeline(
         final_status = write_pretrain_status(
             "ready",
             "complete",
-            f"All {len(list_ready_profiles(base))}/{len(PROFILE_ORDER)} style profiles pre-trained and ready on Modal Volume.",
+            f"{len(list_ready_profiles(base))} / {len(PROFILE_ORDER)} style profiles ready.",
             active_profile=None,
             tracks_ingested=len(track_wavs),
             started_at=started_at,
+            estimated_remaining_sec=0.0,
             root=base,
             volume=volume,
         )
@@ -1813,7 +1947,7 @@ def _generate_4_lanes_gpu(
     clean: dict,
     progress_cb: Optional[Callable[[str, Optional[str], List[dict]], None]] = None,
 ) -> dict:
-    """Run 4-lane neural generation on NVIDIA L4, loading pre-trained Volume LoRAs & reference stems."""
+    """Run enabled-lane neural generation on NVIDIA L4, loading pre-trained Volume LoRAs & reference stems."""
     import soundfile as sf
     import torch
 
@@ -1830,7 +1964,19 @@ def _generate_4_lanes_gpu(
     sid = clean["slice_id"]
     bpm = clean["bpm"]
     req_dur = clean["duration_sec"]
+    enabled_lanes = list(clean.get("enabled_lanes") or [d["lane_id"] for d in LANE_DEFS])
+    enabled_set = set(enabled_lanes)
+    total_enabled = len(enabled_lanes)
     full_prompt = _compose_conditioned_prompt(clean, manifest)
+
+    def _lane_pos(lid: str) -> int:
+        return (enabled_lanes.index(lid) + 1) if lid in enabled_lanes else 1
+
+    def _next_enabled_after(lid: str) -> Optional[str]:
+        if lid not in enabled_lanes:
+            return enabled_lanes[0] if enabled_lanes else None
+        idx = enabled_lanes.index(lid)
+        return enabled_lanes[idx + 1] if (idx + 1) < len(enabled_lanes) else None
 
     pdir = base / "profiles" / sid
     ace_lora_dir = pdir / "ace_step_lora"
@@ -1841,246 +1987,241 @@ def _generate_4_lanes_gpu(
     lanes_out: List[dict] = []
     with tempfile.TemporaryDirectory() as td:
         temp_dir = Path(td)
-        _emit("Preparing reference & style adapters…", "lane_1_acestep_lora", lanes_out)
+        first_lid = enabled_lanes[0] if enabled_lanes else "lane_1_acestep_lora"
+        _emit("Preparing reference & style adapters…", first_lid, lanes_out)
         ref_wav = _resolve_reference_wav_for_request(clean, manifest, temp_dir, base)
         has_explicit_ref = bool(clean.get("reference_audio_b64") or clean.get("input_mode") == "ref_track")
 
         # Lane 1: ACE-Step 1.5 (+ personal LoRA + optional audio2audio reference conditioning)
-        l1_dur = float(min(req_dur, 600))
-        from acestep.pipeline_ace_step import ACEStepPipeline
+        if "lane_1_acestep_lora" in enabled_set:
+            pos1 = _lane_pos("lane_1_acestep_lora")
+            l1_dur = float(min(req_dur, 600))
+            from acestep.pipeline_ace_step import ACEStepPipeline
 
-        if "ace_step_pipe" not in _MODEL_RAM_CACHE:
-            if not _acestep_cached(base):
-                _emit("Downloading ACE-Step weights (first run only)…", "lane_1_acestep_lora", lanes_out)
-            else:
-                _emit("Loading ACE-Step 1.5 onto L4 GPU…", "lane_1_acestep_lora", lanes_out)
-            ckpt_dir = str(base / "hf_cache" / "ace_step")
-            p = ACEStepPipeline(checkpoint_dir=ckpt_dir, dtype="bfloat16" if device == "cuda" else "float32")
-            p.load_checkpoint(p.checkpoint_dir)
-            _MODEL_RAM_CACHE["ace_step_pipe"] = p
-        _emit("Rendering Lane 1/4: ACE-Step 1.5…", "lane_1_acestep_lora", lanes_out)
-        ace_pipe = _MODEL_RAM_CACHE["ace_step_pipe"]
-        if not ace_lora_ready and getattr(ace_pipe, "lora_path", "none") != "none":
-            try:
-                ace_pipe.ace_step_transformer.unload_lora()
-            except Exception:
-                pass
-            ace_pipe.lora_path = "none"
-        ace_out_wav = temp_dir / "lane1_acestep.wav"
-        ace_pipe(
-            format="wav",
-            audio_duration=l1_dur,
-            prompt=full_prompt,
-            lyrics="[inst]",
-            infer_step=35,
-            guidance_scale=15.0,
-            scheduler_type="euler",
-            cfg_type="apg",
-            omega_scale=10.0,
-            lora_name_or_path=str(ace_lora_dir) if ace_lora_ready else "none",
-            lora_weight=0.85 if ace_lora_ready else 1.0,
-            audio2audio_enable=bool(has_explicit_ref and ref_wav is not None),
-            ref_audio_strength=0.45,
-            ref_audio_input=str(ref_wav) if (has_explicit_ref and ref_wav is not None) else None,
-            save_path=str(ace_out_wav),
-        )
-        if not ace_lora_ready:
-            ace_pipe.lora_path = "none"
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        ace_info = sf.info(str(ace_out_wav))
-        exact_l1_sec = round(float(ace_info.frames) / float(max(1, ace_info.samplerate)), 2)
-        lanes_out.append({
-            "lane_id": "lane_1_acestep_lora",
-            "title": "ACE-Step 1.5",
-            "duration_sec": exact_l1_sec,
-            "pretrained_lora": ace_lora_ready,
-            "audio_url": encode_wav_bytes_to_data_uri(ace_out_wav.read_bytes(), prefer_mp3=True),
-        })
-        _emit("Rendering Lane 2/4: Stable Audio Open…", "lane_2_stable_audio_lora", lanes_out)
-
-        # Lane 2: Stable Audio Open (if HF_TOKEN set & accepted) with automatic ungated AudioLDM2-Music fallback
-        l2_dur = float(min(req_dur, 47))
-        l2_audio_uri = None
-        exact_l2_sec = 0.0
-        hf_token = (os.environ.get("HF_TOKEN") or "").strip() or None
-        if hf_token:
-            try:
-                from diffusers import StableAudioPipeline
-
-                if "sao_pipe" not in _MODEL_RAM_CACHE:
-                    if not _hf_repo_cached(base, "stabilityai/stable-audio-open-1.0"):
-                        _emit("Downloading Stable Audio weights (first run only)…", "lane_2_stable_audio_lora", lanes_out)
-                    _MODEL_RAM_CACHE["sao_pipe"] = StableAudioPipeline.from_pretrained(
-                        "stabilityai/stable-audio-open-1.0",
-                        torch_dtype=torch.float16 if device == "cuda" else torch.float32,
-                        token=hf_token,
-                    )
-                _emit("Rendering Lane 2/4: Stable Audio Open…", "lane_2_stable_audio_lora", lanes_out)
-                sao_pipe = _MODEL_RAM_CACHE["sao_pipe"].to(device)
-                with torch.no_grad():
-                    sao_res = sao_pipe(
-                        prompt=full_prompt,
-                        negative_prompt="low quality, clipping, noise, spoken dialogue",
-                        num_inference_steps=60,
-                        audio_end_in_s=l2_dur,
-                    )
-                wav_sao = sao_res.audios[0].detach().cpu().float().numpy()
-                sao_pipe.to("cpu")
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                l2_audio_uri, exact_l2_sec = waveform_array_to_data_uri_and_duration(
-                    wav_sao, sample_rate=int(sao_pipe.vae.sampling_rate)
-                )
-            except Exception:
-                l2_audio_uri = None
-
-        if l2_audio_uri is None:
-            from diffusers import AudioLDM2Pipeline
-
-            if "audioldm2_pipe" not in _MODEL_RAM_CACHE:
-                if not _hf_repo_cached(base, "cvssp/audioldm2-music"):
-                    _emit("Downloading AudioLDM2 weights (first run only)…", "lane_2_stable_audio_lora", lanes_out)
-                _MODEL_RAM_CACHE["audioldm2_pipe"] = AudioLDM2Pipeline.from_pretrained(
-                    "cvssp/audioldm2-music",
-                    torch_dtype=torch.float16 if device == "cuda" else torch.float32,
-                )
-            _emit("Rendering Lane 2/4: Stable Audio Open…", "lane_2_stable_audio_lora", lanes_out)
-            aldm_pipe = _MODEL_RAM_CACHE["audioldm2_pipe"].to(device)
-            aldm_dur = min(l2_dur, 30.0)
-            with torch.no_grad():
-                aldm_res = aldm_pipe(
-                    full_prompt,
-                    negative_prompt="low quality, distortion, harsh static",
-                    num_inference_steps=60,
-                    audio_length_in_s=aldm_dur,
-                )
-            wav_aldm = aldm_res.audios[0]
-            aldm_pipe.to("cpu")
+            if "ace_step_pipe" not in _MODEL_RAM_CACHE:
+                if not _acestep_cached(base):
+                    _emit("Downloading ACE-Step weights (first run only)…", "lane_1_acestep_lora", lanes_out)
+                else:
+                    _emit("Loading ACE-Step 1.5 onto L4 GPU…", "lane_1_acestep_lora", lanes_out)
+                ckpt_dir = str(base / "hf_cache" / "ace_step")
+                p = ACEStepPipeline(checkpoint_dir=ckpt_dir, dtype="bfloat16" if device == "cuda" else "float32")
+                p.load_checkpoint(p.checkpoint_dir)
+                _MODEL_RAM_CACHE["ace_step_pipe"] = p
+            _emit(f"Rendering {pos1}/{total_enabled}: ACE-Step 1.5…", "lane_1_acestep_lora", lanes_out)
+            ace_pipe = _MODEL_RAM_CACHE["ace_step_pipe"]
+            if not ace_lora_ready and getattr(ace_pipe, "lora_path", "none") != "none":
+                try:
+                    ace_pipe.ace_step_transformer.unload_lora()
+                except Exception:
+                    pass
+                ace_pipe.lora_path = "none"
+            ace_out_wav = temp_dir / "lane1_acestep.wav"
+            ace_pipe(
+                format="wav",
+                audio_duration=l1_dur,
+                prompt=full_prompt,
+                lyrics="[inst]",
+                infer_step=35,
+                guidance_scale=15.0,
+                scheduler_type="euler",
+                cfg_type="apg",
+                omega_scale=10.0,
+                lora_name_or_path=str(ace_lora_dir) if ace_lora_ready else "none",
+                lora_weight=0.85 if ace_lora_ready else 1.0,
+                audio2audio_enable=bool(has_explicit_ref and ref_wav is not None),
+                ref_audio_strength=0.45,
+                ref_audio_input=str(ref_wav) if (has_explicit_ref and ref_wav is not None) else None,
+                save_path=str(ace_out_wav),
+            )
+            if not ace_lora_ready:
+                ace_pipe.lora_path = "none"
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            l2_audio_uri, exact_l2_sec = waveform_array_to_data_uri_and_duration(wav_aldm, sample_rate=16000)
+            ace_info = sf.info(str(ace_out_wav))
+            exact_l1_sec = round(float(ace_info.frames) / float(max(1, ace_info.samplerate)), 2)
+            lanes_out.append({
+                "lane_id": "lane_1_acestep_lora",
+                "title": "ACE-Step 1.5",
+                "duration_sec": exact_l1_sec,
+                "pretrained_lora": ace_lora_ready,
+                "audio_url": encode_wav_bytes_to_data_uri(ace_out_wav.read_bytes(), prefer_mp3=True),
+            })
+            nxt = _next_enabled_after("lane_1_acestep_lora")
+            if nxt:
+                _emit(f"Preparing {nxt}…", nxt, lanes_out)
 
-        lanes_out.append({
-            "lane_id": "lane_2_stable_audio_lora",
-            "title": "Stable Audio Open",
-            "duration_sec": exact_l2_sec,
-            "pretrained_lora": bool(sid != "none_base" and (pdir / "style_bank.pt").exists()),
-            "audio_url": l2_audio_uri,
-        })
-        _emit("Rendering Lane 3/4: HeartMuLa…", "lane_3_zero_shot_dual", lanes_out)
+        # Lane 2: Stable Audio Open 1.0 (44.1 kHz stereo — never fall back to low-rate 16 kHz models)
+        if "lane_2_stable_audio_lora" in enabled_set:
+            pos2 = _lane_pos("lane_2_stable_audio_lora")
+            l2_dur = float(min(req_dur, 47))
+            l2_audio_uri = None
+            exact_l2_sec = 0.0
+            l2_notice = ""
+            hf_token = (os.environ.get("HF_TOKEN") or "").strip() or None
+            if not hf_token:
+                l2_notice = "Add HF_TOKEN to Modal secret for real 44.1 kHz Stable Audio Open"
+            else:
+                try:
+                    from diffusers import StableAudioPipeline
 
-        # Lane 3: Zero-Shot Dual Reference + Text Conditioning (MusicGen-Stereo-Melody + CLAP/Reference Stem)
-        l3_dur = float(min(req_dur, 30))
-        from transformers import AutoProcessor, MusicgenMelodyForConditionalGeneration
+                    if "sao_pipe" not in _MODEL_RAM_CACHE:
+                        if not _hf_repo_cached(base, "stabilityai/stable-audio-open-1.0"):
+                            _emit("Downloading Stable Audio weights (first run only)…", "lane_2_stable_audio_lora", lanes_out)
+                        _MODEL_RAM_CACHE["sao_pipe"] = StableAudioPipeline.from_pretrained(
+                            "stabilityai/stable-audio-open-1.0",
+                            torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+                            token=hf_token,
+                        )
+                    _emit(f"Rendering {pos2}/{total_enabled}: Stable Audio Open…", "lane_2_stable_audio_lora", lanes_out)
+                    sao_pipe = _MODEL_RAM_CACHE["sao_pipe"].to(device)
+                    with torch.no_grad():
+                        sao_res = sao_pipe(
+                            prompt=full_prompt,
+                            negative_prompt="low quality, clipping, noise, spoken dialogue",
+                            num_inference_steps=60,
+                            audio_end_in_s=l2_dur,
+                        )
+                    wav_sao = sao_res.audios[0].detach().cpu().float().numpy()
+                    sao_pipe.to("cpu")
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    l2_audio_uri, exact_l2_sec = waveform_array_to_data_uri_and_duration(
+                        wav_sao, sample_rate=int(sao_pipe.vae.sampling_rate)
+                    )
+                except Exception:
+                    l2_audio_uri = None
+                    l2_notice = "Accept stabilityai/stable-audio-open-1.0 license on HuggingFace and set HF_TOKEN"
 
-        if "melody_pipe" not in _MODEL_RAM_CACHE:
-            if not _hf_repo_cached(base, "facebook/musicgen-stereo-melody"):
-                _emit("Downloading HeartMuLa weights (first run only)…", "lane_3_zero_shot_dual", lanes_out)
-            _MODEL_RAM_CACHE["melody_pipe"] = (
-                AutoProcessor.from_pretrained("facebook/musicgen-stereo-melody"),
-                MusicgenMelodyForConditionalGeneration.from_pretrained(
-                    "facebook/musicgen-stereo-melody",
-                    torch_dtype=torch.float16 if device == "cuda" else torch.float32,
-                ),
-            )
-        _emit("Rendering Lane 3/4: HeartMuLa…", "lane_3_zero_shot_dual", lanes_out)
-        mel_proc, mel_model = _MODEL_RAM_CACHE["melody_pipe"]
-        mel_model.to(device).eval()
-        if ref_wav is not None and ref_wav.exists():
-            import torchaudio
+            lanes_out.append({
+                "lane_id": "lane_2_stable_audio_lora",
+                "title": "Stable Audio Open",
+                "duration_sec": exact_l2_sec,
+                "pretrained_lora": False,
+                "audio_url": l2_audio_uri,
+                "needs_hf_token": l2_audio_uri is None,
+                "notice": l2_notice,
+            })
+            nxt = _next_enabled_after("lane_2_stable_audio_lora")
+            if nxt:
+                _emit(f"Preparing {nxt}…", nxt, lanes_out)
 
-            ref_np, ref_sr = sf.read(str(ref_wav), dtype="float32", always_2d=True)
-            ref_mono_t = torch.from_numpy(ref_np.mean(axis=1)).float()
-            target_mel_sr = int(getattr(mel_proc.feature_extractor, "sampling_rate", 32000))
-            if int(ref_sr) != target_mel_sr:
-                ref_mono_t = torchaudio.functional.resample(ref_mono_t, int(ref_sr), target_mel_sr)
-            mel_inputs = mel_proc(
-                audio=ref_mono_t.numpy(),
-                sampling_rate=target_mel_sr,
-                text=[full_prompt],
-                padding=True,
-                return_tensors="pt",
-            )
-        else:
-            mel_inputs = mel_proc(text=[full_prompt], padding=True, return_tensors="pt")
-        mel_inputs = {
-            k: (v.to(device=device, dtype=mel_model.dtype) if v.is_floating_point() else v.to(device))
-            for k, v in mel_inputs.items()
-        }
-        max_new_tokens_l3 = max(128, int(round(l3_dur * 50)) + 8)
-        with torch.no_grad():
-            mel_out = mel_model.generate(**mel_inputs, do_sample=True, guidance_scale=3.0, max_new_tokens=max_new_tokens_l3)
-        mel_wav = mel_out[0].detach().cpu().float().numpy()
-        mel_sr = int(mel_model.config.audio_encoder.sampling_rate)
-        mel_model.to("cpu")
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        # Lane 3: MusicGen Melody (Zero-shot reference + text conditioning, 32 kHz stereo)
+        if "lane_3_zero_shot_dual" in enabled_set:
+            pos3 = _lane_pos("lane_3_zero_shot_dual")
+            l3_dur = float(min(req_dur, 30))
+            from transformers import AutoProcessor, MusicgenMelodyForConditionalGeneration
 
-        l3_uri, exact_l3_sec = waveform_array_to_data_uri_and_duration(mel_wav, sample_rate=mel_sr)
-        lanes_out.append({
-            "lane_id": "lane_3_zero_shot_dual",
-            "title": "HeartMuLa",
-            "duration_sec": exact_l3_sec,
-            "pretrained_lora": bool(ref_wav is not None),
-            "audio_url": l3_uri,
-        })
-        _emit("Rendering Lane 4/4: MusicGen-Style…", "lane_4_musicgen_style", lanes_out)
+            if "melody_pipe" not in _MODEL_RAM_CACHE:
+                if not _hf_repo_cached(base, "facebook/musicgen-stereo-melody"):
+                    _emit("Downloading MusicGen Melody weights (first run only)…", "lane_3_zero_shot_dual", lanes_out)
+                _MODEL_RAM_CACHE["melody_pipe"] = (
+                    AutoProcessor.from_pretrained("facebook/musicgen-stereo-melody"),
+                    MusicgenMelodyForConditionalGeneration.from_pretrained(
+                        "facebook/musicgen-stereo-melody",
+                        torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+                    ),
+                )
+            _emit(f"Rendering {pos3}/{total_enabled}: MusicGen Melody (Zero-shot)…", "lane_3_zero_shot_dual", lanes_out)
+            mel_proc, mel_model = _MODEL_RAM_CACHE["melody_pipe"]
+            mel_model.to(device).eval()
+            if ref_wav is not None and ref_wav.exists():
+                import torchaudio
+
+                ref_np, ref_sr = sf.read(str(ref_wav), dtype="float32", always_2d=True)
+                ref_mono_t = torch.from_numpy(ref_np.mean(axis=1)).float()
+                target_mel_sr = int(getattr(mel_proc.feature_extractor, "sampling_rate", 32000))
+                if int(ref_sr) != target_mel_sr:
+                    ref_mono_t = torchaudio.functional.resample(ref_mono_t, int(ref_sr), target_mel_sr)
+                mel_inputs = mel_proc(
+                    audio=ref_mono_t.numpy(),
+                    sampling_rate=target_mel_sr,
+                    text=[full_prompt],
+                    padding=True,
+                    return_tensors="pt",
+                )
+            else:
+                mel_inputs = mel_proc(text=[full_prompt], padding=True, return_tensors="pt")
+            mel_inputs = {
+                k: (v.to(device=device, dtype=mel_model.dtype) if v.is_floating_point() else v.to(device))
+                for k, v in mel_inputs.items()
+            }
+            max_new_tokens_l3 = max(128, int(round(l3_dur * 50)) + 8)
+            with torch.no_grad():
+                mel_out = mel_model.generate(**mel_inputs, do_sample=True, guidance_scale=3.0, max_new_tokens=max_new_tokens_l3)
+            mel_wav = mel_out[0].detach().cpu().float().numpy()
+            mel_sr = int(mel_model.config.audio_encoder.sampling_rate)
+            mel_model.to("cpu")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            l3_uri, exact_l3_sec = waveform_array_to_data_uri_and_duration(mel_wav, sample_rate=mel_sr)
+            lanes_out.append({
+                "lane_id": "lane_3_zero_shot_dual",
+                "title": "MusicGen Melody (Zero-shot)",
+                "duration_sec": exact_l3_sec,
+                "pretrained_lora": bool(ref_wav is not None),
+                "audio_url": l3_uri,
+            })
+            nxt = _next_enabled_after("lane_3_zero_shot_dual")
+            if nxt:
+                _emit(f"Preparing {nxt}…", nxt, lanes_out)
 
         # Lane 4: MusicGen-Style (+ personal pre-trained decoder LoRA adapter)
-        l4_dur = float(min(req_dur, 30))
-        from peft import PeftModel
-        from transformers import MusicgenForConditionalGeneration
+        if "lane_4_musicgen_style" in enabled_set:
+            pos4 = _lane_pos("lane_4_musicgen_style")
+            l4_dur = float(min(req_dur, 30))
+            from peft import PeftModel
+            from transformers import AutoProcessor, MusicgenForConditionalGeneration
 
-        if "musicgen_small_pipe" not in _MODEL_RAM_CACHE:
-            if not _hf_repo_cached(base, "facebook/musicgen-stereo-small"):
-                _emit("Downloading MusicGen weights (first run only)…", "lane_4_musicgen_style", lanes_out)
-            _MODEL_RAM_CACHE["musicgen_small_pipe"] = {
-                "proc": AutoProcessor.from_pretrained("facebook/musicgen-stereo-small"),
-                "model": MusicgenForConditionalGeneration.from_pretrained(
-                    "facebook/musicgen-stereo-small",
-                    torch_dtype=torch.float16 if device == "cuda" else torch.float32,
-                ),
-                "loaded_adapters": set(),
-            }
-        _emit("Rendering Lane 4/4: MusicGen-Style…", "lane_4_musicgen_style", lanes_out)
-        mg_entry = _MODEL_RAM_CACHE["musicgen_small_pipe"]
-        mg_proc = mg_entry["proc"]
-        mg_base = mg_entry["model"]
-        if mg_lora_ready:
-            adapter_key = f"lora_{sid}"
-            if not hasattr(mg_base.decoder, "peft_config"):
-                mg_base.decoder = PeftModel.from_pretrained(mg_base.decoder, str(mg_lora_dir), adapter_name=adapter_key)
-                mg_entry["loaded_adapters"].add(adapter_key)
-            else:
-                if adapter_key not in mg_entry["loaded_adapters"]:
-                    mg_base.decoder.load_adapter(str(mg_lora_dir), adapter_name=adapter_key)
+            if "musicgen_small_pipe" not in _MODEL_RAM_CACHE:
+                if not _hf_repo_cached(base, "facebook/musicgen-stereo-small"):
+                    _emit("Downloading MusicGen weights (first run only)…", "lane_4_musicgen_style", lanes_out)
+                _MODEL_RAM_CACHE["musicgen_small_pipe"] = {
+                    "proc": AutoProcessor.from_pretrained("facebook/musicgen-stereo-small"),
+                    "model": MusicgenForConditionalGeneration.from_pretrained(
+                        "facebook/musicgen-stereo-small",
+                        torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+                    ),
+                    "loaded_adapters": set(),
+                }
+            _emit(f"Rendering {pos4}/{total_enabled}: MusicGen-Style…", "lane_4_musicgen_style", lanes_out)
+            mg_entry = _MODEL_RAM_CACHE["musicgen_small_pipe"]
+            mg_proc = mg_entry["proc"]
+            mg_base = mg_entry["model"]
+            if mg_lora_ready:
+                adapter_key = f"lora_{sid}"
+                if not hasattr(mg_base.decoder, "peft_config"):
+                    mg_base.decoder = PeftModel.from_pretrained(mg_base.decoder, str(mg_lora_dir), adapter_name=adapter_key)
                     mg_entry["loaded_adapters"].add(adapter_key)
-                mg_base.decoder.set_adapter(adapter_key)
-            mg_base.decoder.enable_adapter_layers()
-        elif hasattr(mg_base.decoder, "disable_adapter_layers"):
-            mg_base.decoder.disable_adapter_layers()
+                else:
+                    if adapter_key not in mg_entry["loaded_adapters"]:
+                        mg_base.decoder.load_adapter(str(mg_lora_dir), adapter_name=adapter_key)
+                        mg_entry["loaded_adapters"].add(adapter_key)
+                    mg_base.decoder.set_adapter(adapter_key)
+                mg_base.decoder.enable_adapter_layers()
+            elif hasattr(mg_base.decoder, "disable_adapter_layers"):
+                mg_base.decoder.disable_adapter_layers()
 
-        mg_base.to(device).eval()
-        mg_inputs = mg_proc(text=[full_prompt], padding=True, return_tensors="pt")
-        mg_inputs = {k: v.to(device) for k, v in mg_inputs.items()}
-        max_new_tokens_l4 = max(128, int(round(l4_dur * 50)) + 8)
-        with torch.no_grad():
-            mg_out = mg_base.generate(**mg_inputs, do_sample=True, guidance_scale=3.0, max_new_tokens=max_new_tokens_l4)
-        mg_wav = mg_out[0].detach().cpu().float().numpy()
-        mg_sr = int(mg_base.config.audio_encoder.sampling_rate)
-        mg_base.to("cpu")
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            mg_base.to(device).eval()
+            mg_inputs = mg_proc(text=[full_prompt], padding=True, return_tensors="pt")
+            mg_inputs = {k: v.to(device) for k, v in mg_inputs.items()}
+            max_new_tokens_l4 = max(128, int(round(l4_dur * 50)) + 8)
+            with torch.no_grad():
+                mg_out = mg_base.generate(**mg_inputs, do_sample=True, guidance_scale=3.0, max_new_tokens=max_new_tokens_l4)
+            mg_wav = mg_out[0].detach().cpu().float().numpy()
+            mg_sr = int(mg_base.config.audio_encoder.sampling_rate)
+            mg_base.to("cpu")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
-        l4_uri, exact_l4_sec = waveform_array_to_data_uri_and_duration(mg_wav, sample_rate=mg_sr)
-        lanes_out.append({
-            "lane_id": "lane_4_musicgen_style",
-            "title": "MusicGen-Style",
-            "duration_sec": exact_l4_sec,
-            "pretrained_lora": mg_lora_ready,
-            "audio_url": l4_uri,
-        })
+            l4_uri, exact_l4_sec = waveform_array_to_data_uri_and_duration(mg_wav, sample_rate=mg_sr)
+            lanes_out.append({
+                "lane_id": "lane_4_musicgen_style",
+                "title": "MusicGen-Style",
+                "duration_sec": exact_l4_sec,
+                "pretrained_lora": mg_lora_ready,
+                "audio_url": l4_uri,
+            })
 
     return {
         "ok": True,
@@ -2089,6 +2230,7 @@ def _generate_4_lanes_gpu(
         "slice_id": sid,
         "bpm": bpm,
         "duration_sec": req_dur,
+        "enabled_lanes": enabled_lanes,
         "pretrained": bool(ace_lora_ready or mg_lora_ready),
         "profiles_ready": list_ready_profiles(base),
         "lanes": lanes_out,
@@ -2107,24 +2249,38 @@ def render_audition_local_or_gpu(
         req_dur = clean["duration_sec"]
         bpm = clean["bpm"]
         ready = list_ready_profiles()
+        enabled_lanes = list(clean.get("enabled_lanes") or [d["lane_id"] for d in LANE_DEFS])
+        selected_defs = [d for d in LANE_DEFS if d["lane_id"] in set(enabled_lanes)]
         lanes_out: List[dict] = []
-        for idx, lane in enumerate(LANE_DEFS, start=1):
+        simulate_no_hf = os.environ.get("STUDIO_SIMULATE_MISSING_HF_TOKEN") == "1" and not (os.environ.get("HF_TOKEN") or "").strip()
+        for idx, lane in enumerate(selected_defs, start=1):
             if progress_cb is not None:
-                progress_cb(f"Rendering Lane {idx}/{len(LANE_DEFS)}: {lane['title']}…", lane["lane_id"], lanes_out)
-            clip_sec = min(req_dur, lane["max_duration_sec"])
-            synth_dur = float(min(clip_sec, 6))
-            exact_synth_sec = round(float(int(22050 * synth_dur)) / 22050.0, 2)
-            lanes_out.append({
-                "lane_id": lane["lane_id"],
-                "title": lane["title"],
-                "duration_sec": exact_synth_sec,
-                "pretrained_lora": clean["slice_id"] in ready,
-                "audio_url": synth_warm_chord_wav_data_uri(lane["root_hz"], bpm, seconds=synth_dur, sr=22050),
-            })
-            if progress_cb is not None and idx < len(LANE_DEFS):
-                next_lane = LANE_DEFS[idx]
+                progress_cb(f"Rendering {idx}/{len(selected_defs)}: {lane['title']}…", lane["lane_id"], lanes_out)
+            if lane["lane_id"] == "lane_2_stable_audio_lora" and simulate_no_hf:
+                lanes_out.append({
+                    "lane_id": lane["lane_id"],
+                    "title": lane["title"],
+                    "duration_sec": 0.0,
+                    "pretrained_lora": False,
+                    "audio_url": None,
+                    "needs_hf_token": True,
+                    "notice": "Add HF_TOKEN to Modal secret for real 44.1 kHz Stable Audio Open",
+                })
+            else:
+                clip_sec = min(req_dur, lane["max_duration_sec"])
+                synth_dur = float(min(clip_sec, 6))
+                exact_synth_sec = round(float(int(22050 * synth_dur)) / 22050.0, 2)
+                lanes_out.append({
+                    "lane_id": lane["lane_id"],
+                    "title": lane["title"],
+                    "duration_sec": exact_synth_sec,
+                    "pretrained_lora": clean["slice_id"] in ready,
+                    "audio_url": synth_warm_chord_wav_data_uri(lane["root_hz"], bpm, seconds=synth_dur, sr=22050),
+                })
+            if progress_cb is not None and idx < len(selected_defs):
+                next_lane = selected_defs[idx]
                 progress_cb(
-                    f"Rendering Lane {idx + 1}/{len(LANE_DEFS)}: {next_lane['title']}…",
+                    f"Rendering {idx + 1}/{len(selected_defs)}: {next_lane['title']}…",
                     next_lane["lane_id"],
                     lanes_out,
                 )
@@ -2135,6 +2291,7 @@ def render_audition_local_or_gpu(
             "slice_id": clean["slice_id"],
             "bpm": bpm,
             "duration_sec": req_dur,
+            "enabled_lanes": enabled_lanes,
             "pretrained": clean["slice_id"] in ready,
             "profiles_ready": ready,
             "lanes": lanes_out,
@@ -2148,7 +2305,7 @@ def render_audition_local_or_gpu(
         rdir_name, enriched_lanes = persist_render_bundle(
             sync_job_id,
             status="ready",
-            stage="All 4 lanes ready.",
+            stage=f"All {len(result['lanes'])} lanes ready.",
             clean_req=clean,
             lanes=result["lanes"],
             created_at=now_iso,
@@ -2176,12 +2333,13 @@ def execute_generate_job(
     root: Optional[Path] = None,
     volume: Any = None,
 ) -> dict:
-    """Run async 4-lane generation and commit progressive per-lane updates to `/models/jobs/<job_id>.json`."""
+    """Run async enabled-lane generation and commit progressive per-lane updates to `/models/jobs/<job_id>.json`."""
     base = root or models_root()
     reload_volume_safe(volume, min_interval_sec=0.0)
     cleanup_old_generate_jobs(root=base)
     clean = sanitize_generation_request(request)
     latest_lanes: List[dict] = []
+    first_lid = (clean.get("enabled_lanes") or [LANE_DEFS[0]["lane_id"]])[0]
 
     def _on_progress(stage_msg: str, active_lane: Optional[str], lanes_so_far: List[dict]) -> None:
         latest_lanes[:] = list(lanes_so_far)
@@ -2197,12 +2355,12 @@ def execute_generate_job(
         )
 
     try:
-        _on_progress("Preparing L4 GPU pipeline…", LANE_DEFS[0]["lane_id"], [])
+        _on_progress("Preparing L4 GPU pipeline…", first_lid, [])
         result = render_audition_local_or_gpu(clean, volume=volume, progress_cb=_on_progress)
         return write_generate_job_status(
             job_id,
             status="ready",
-            stage="All 4 lanes ready.",
+            stage=f"All {len(result['lanes'])} lanes ready.",
             clean_req=clean,
             lanes=result["lanes"],
             active_lane_id=None,
@@ -2220,6 +2378,705 @@ def execute_generate_job(
             clean_req=clean,
             lanes=latest_lanes,
             active_lane_id=None,
+            error=err_msg,
+            root=base,
+            volume=volume,
+        )
+        raise
+
+
+def make_eval_id() -> str:
+    return f"eval_{int(time.time())}_{secrets.token_hex(3)}"
+
+
+def is_valid_eval_id(eval_id: Any) -> bool:
+    return bool(isinstance(eval_id, str) and EVAL_ID_RE.match(eval_id.strip()))
+
+
+def _find_eval_dir_for_id(eval_id: str, root: Optional[Path] = None) -> Optional[Path]:
+    if not is_valid_eval_id(eval_id):
+        return None
+    evals_dir = (root or models_root()) / "evals"
+    if not evals_dir.exists():
+        return None
+    clean_id = eval_id.strip()
+    suffix = f"_{clean_id}"
+    try:
+        for entry in sorted(evals_dir.iterdir(), key=lambda p: p.name, reverse=True):
+            if entry.is_dir() and (entry.name == clean_id or entry.name.endswith(suffix)):
+                return entry
+    except OSError:
+        return None
+    return None
+
+
+def prune_old_eval_bundles(root: Optional[Path] = None, max_bundles: int = MAX_EVAL_BUNDLES) -> int:
+    evals_dir = (root or models_root()) / "evals"
+    if not evals_dir.exists():
+        return 0
+    try:
+        dirs = sorted([d for d in evals_dir.iterdir() if d.is_dir()], key=lambda p: p.name, reverse=True)
+    except OSError:
+        return 0
+    removed = 0
+    for stale_dir in dirs[max_bundles:]:
+        try:
+            shutil.rmtree(stale_dir, ignore_errors=True)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def compute_wav_peaks_from_file(wav_path: Path, bars: int = 48) -> Tuple[float, List[int]]:
+    """Extract `(exact_duration_sec, normalized_48_bar_peaks)` from any WAV file."""
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        data, sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
+        frames = int(data.shape[0])
+        dur_sec = round(float(frames) / float(max(1, sr)), 2)
+        if frames <= 0:
+            return 0.0, [20] * bars
+        mono = np.abs(data).mean(axis=1)
+        peak_global = float(mono.max()) or 1.0
+        chunk = max(1, frames // bars)
+        peaks: List[int] = []
+        for b in range(bars):
+            start = b * chunk
+            end = frames if b == bars - 1 else min(frames, (b + 1) * chunk)
+            seg = mono[start:end]
+            val = float(seg.max()) / peak_global if seg.size > 0 else 0.12
+            peaks.append(max(12, min(100, int(round(12 + val * 88)))))
+        return dur_sec, peaks
+    except Exception:
+        pass
+
+    try:
+        import array
+
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = max(1, wf.getframerate())
+            n_frames = wf.getnframes()
+            n_ch = max(1, wf.getnchannels())
+            sampwidth = wf.getsampwidth()
+            raw = wf.readframes(n_frames)
+        dur_sec = round(float(n_frames) / float(sr), 2)
+        if sampwidth == 2 and len(raw) >= 2:
+            samples = array.array("h")
+            samples.frombytes(raw[: (len(raw) // 2) * 2])
+            total_s = len(samples)
+            step = max(1, total_s // bars)
+            raw_peaks = []
+            for b in range(bars):
+                seg = samples[b * step : min(total_s, (b + 1) * step) : n_ch]
+                raw_peaks.append(max((abs(int(x)) for x in seg), default=0))
+            max_p = max(raw_peaks) or 1
+            return dur_sec, [max(12, min(100, int(round(12 + (p / max_p) * 88)))) for p in raw_peaks]
+        return dur_sec, [36] * bars
+    except Exception:
+        return 0.0, [36] * bars
+
+
+def encode_wav_file_to_eval_asset(src_wav: Path, dst_stem: Path) -> Tuple[Path, float, List[int]]:
+    """Measure exact duration + 48 peaks and encode to compact ~190kbps MP3 (with atomic WAV fallback)."""
+    dur_sec, peaks = compute_wav_peaks_from_file(src_wav, bars=48)
+    dst_stem.parent.mkdir(parents=True, exist_ok=True)
+    if os.environ.get("STUDIO_SYNTH_FALLBACK") != "1" and shutil.which("ffmpeg"):
+        mp3_path = dst_stem.with_suffix(".mp3")
+        tmp_mp3 = dst_stem.parent / f".{mp3_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(src_wav),
+                "-vn",
+                "-codec:a",
+                "libmp3lame",
+                "-qscale:a",
+                "2",
+                str(tmp_mp3),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0 and tmp_mp3.exists() and tmp_mp3.stat().st_size > 0:
+            os.replace(tmp_mp3, mp3_path)
+            return mp3_path, dur_sec, peaks
+        try:
+            tmp_mp3.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    wav_path = dst_stem.with_suffix(".wav")
+    tmp_wav = dst_stem.parent / f".{wav_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    shutil.copyfile(src_wav, tmp_wav)
+    os.replace(tmp_wav, wav_path)
+    return wav_path, dur_sec, peaks
+
+
+def sanitize_eval_request(payload: dict) -> dict:
+    valid_sweeps = [d["id"] for d in EVAL_SWEEP_DEFS]
+    raw_sweeps = payload.get("sweeps")
+    if isinstance(raw_sweeps, list):
+        wanted = {str(x or "").strip() for x in raw_sweeps}
+        sweeps = [sid for sid in valid_sweeps if sid in wanted]
+        if not sweeps:
+            sweeps = list(valid_sweeps)
+    else:
+        sweeps = list(valid_sweeps)
+    try:
+        dur = max(10.0, min(60.0, round(float(payload.get("duration_sec", 30.0)), 1)))
+    except (TypeError, ValueError):
+        dur = 30.0
+    return {"sweeps": sweeps, "duration_sec": dur}
+
+
+def build_eval_suite_plan(manifest: dict, sweeps: Optional[List[str]] = None, duration_sec: float = 30.0) -> List[dict]:
+    """Build the 21-row ACE-Step 3-sweep evaluation matrix (7 style targets x 3 sweeps at 30.0s)."""
+    wanted_sweeps = sweeps or [d["id"] for d in EVAL_SWEEP_DEFS]
+    sweep_map = {d["id"]: d for d in EVAL_SWEEP_DEFS}
+    slices_by_id = {s["id"]: s for s in manifest.get("lora_slices") or []}
+    presets = manifest.get("prompt_presets") or []
+
+    fw_preset = next(
+        (p for p in presets if p.get("id") == "flowing_wave_arc" or p.get("slice_id") == "flowing_wave_27"),
+        {
+            "prompt": "Warm ecstatic dance pulse, rolling sub-bass groove, organic hand percussion, evolving analog pad lift and lush hall tail",
+            "bpm": 118,
+        },
+    )
+    matched_by_slice: Dict[str, dict] = {}
+    for p in presets:
+        psid = str(p.get("slice_id") or "")
+        if psid and psid not in matched_by_slice:
+            matched_by_slice[psid] = p
+
+    rows: List[dict] = []
+    row_idx = 0
+    for sw_id in wanted_sweeps:
+        sw_def = sweep_map.get(sw_id)
+        if not sw_def:
+            continue
+        for sid in EVAL_STYLE_ORDER:
+            if sid != "none_base" and sid not in slices_by_id:
+                continue
+            row_idx += 1
+            style_label = "Base models" if sid == "none_base" else slices_by_id[sid]["name"]
+            use_ref = sw_id == "flowing_wave_ref"
+            if sw_id == "matched_style_prompt" and sid in matched_by_slice:
+                pr = matched_by_slice[sid]
+                prompt_text = str(pr.get("prompt") or fw_preset["prompt"])
+                bpm_val = int(pr.get("bpm") or 118)
+            else:
+                prompt_text = str(fw_preset["prompt"])
+                bpm_val = int(fw_preset.get("bpm") or 118)
+
+            rows.append({
+                "row_index": row_idx,
+                "row_id": f"r{row_idx:02d}_{sw_def['short_slug']}_{sid}",
+                "sweep_id": sw_id,
+                "sweep_label": sw_def["label"],
+                "sweep_short": sw_def["short_slug"],
+                "slice_id": sid,
+                "style_label": style_label,
+                "engine": "ACE-Step 1.5",
+                "input_mode": "ref_track" if use_ref else "prompt_only",
+                "ref_track_id": "flowing_wave_27" if use_ref else "",
+                "ref_label": "Flowing Wave 27" if use_ref else "None",
+                "prompt": prompt_text,
+                "bpm": bpm_val,
+                "target_duration_sec": round(float(duration_sec), 1),
+                "status": "pending",
+                "duration_sec": 0.0,
+                "render_sec": 0.0,
+                "pretrained_lora": False,
+                "file_name": "",
+                "peaks": [],
+            })
+    return rows
+
+
+def _missing_eval_ace_loras(rows: List[dict], base: Path) -> List[str]:
+    missing: List[str] = []
+    seen = set()
+    for r in rows:
+        sid = str(r.get("slice_id") or "")
+        if not sid or sid == "none_base" or sid in seen:
+            continue
+        seen.add(sid)
+        lora_file = base / "profiles" / sid / "ace_step_lora" / "pytorch_lora_weights.safetensors"
+        if not lora_file.exists() and not (
+            os.environ.get("STUDIO_SYNTH_FALLBACK") == "1" and is_profile_pretrained(base, sid)
+        ):
+            missing.append(sid)
+    return missing
+
+
+def write_eval_status(
+    eval_id: str,
+    *,
+    status: str,
+    stage: str,
+    rows: List[dict],
+    sweeps: List[str],
+    duration_sec: float,
+    active_row_id: Optional[str] = None,
+    avg_clip_sec: float = 7.5,
+    auto_train_remaining_sec: float = 0.0,
+    created_at: Optional[str] = None,
+    error: Optional[str] = None,
+    root: Optional[Path] = None,
+    volume: Any = None,
+) -> dict:
+    if not is_valid_eval_id(eval_id):
+        raise ValueError(f"Invalid eval_id: {eval_id!r}")
+    base = root or models_root()
+    existing_dir = _find_eval_dir_for_id(eval_id, root=base)
+    now_iso = utc_now_iso()
+    now_epoch = time.time()
+    effective_created = created_at or now_iso
+    if existing_dir is not None:
+        edir = existing_dir
+        meta_file = edir / "metadata.json"
+        if meta_file.exists() and not created_at:
+            try:
+                prev = json.loads(meta_file.read_text(encoding="utf-8"))
+                effective_created = prev.get("created_at") or effective_created
+            except Exception:
+                pass
+    else:
+        ts_slug = _compact_ts_from_iso(effective_created)
+        edir = base / "evals" / f"{ts_slug}_{eval_id.strip()}"
+    edir.mkdir(parents=True, exist_ok=True)
+
+    completed_rows = sum(1 for r in rows if r.get("status") == "ready")
+    total_rows = len(rows)
+    remaining_rows = max(0, total_rows - completed_rows)
+    if status in ("ready", "error"):
+        est_rem = 0.0
+    else:
+        wake_pad = 9.0 if status == "queued" else 0.0
+        est_rem = round(wake_pad + float(auto_train_remaining_sec) + remaining_rows * float(avg_clip_sec), 1)
+
+    payload = {
+        "ok": status != "error",
+        "eval_id": eval_id.strip(),
+        "eval_dir": edir.name,
+        "status": status,
+        "stage": stage,
+        "engine": "ACE-Step 1.5",
+        "sweeps": sweeps,
+        "duration_sec": duration_sec,
+        "active_row_id": active_row_id,
+        "completed_rows": completed_rows,
+        "total_rows": total_rows,
+        "avg_clip_sec": round(float(avg_clip_sec), 2),
+        "estimated_remaining_sec": est_rem,
+        "created_at": effective_created,
+        "updated_at": now_iso,
+        "updated_epoch": now_epoch,
+        "profiles_ready": list_ready_profiles(base),
+        "rows": rows,
+        "error": error,
+    }
+    atomic_write_json(edir / "metadata.json", payload)
+    prune_old_eval_bundles(root=base, max_bundles=MAX_EVAL_BUNDLES)
+    if volume is not None and hasattr(volume, "commit"):
+        try:
+            volume.commit()
+        except Exception:
+            pass
+    return payload
+
+
+def init_eval_suite_bundle(eval_id: str, clean_eval: dict, root: Optional[Path] = None) -> dict:
+    base = root or models_root()
+    manifest = load_manifest()
+    rows = build_eval_suite_plan(manifest, sweeps=clean_eval["sweeps"], duration_sec=clean_eval["duration_sec"])
+    missing_loras = _missing_eval_ace_loras(rows, base)
+    auto_train_sec = len(missing_loras) * 85.0
+    return write_eval_status(
+        eval_id,
+        status="queued",
+        stage="Waking L4 GPU for ACE-Step eval…",
+        rows=rows,
+        sweeps=clean_eval["sweeps"],
+        duration_sec=clean_eval["duration_sec"],
+        active_row_id=rows[0]["row_id"] if rows else None,
+        avg_clip_sec=7.5,
+        auto_train_remaining_sec=auto_train_sec,
+        root=base,
+        volume=None,
+    )
+
+
+def read_eval_status(eval_id: str, root: Optional[Path] = None) -> Optional[dict]:
+    edir = _find_eval_dir_for_id(eval_id, root=root)
+    if edir is None:
+        return None
+    meta_file = edir / "metadata.json"
+    if not meta_file.exists():
+        return None
+    try:
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("status") in ("queued", "running"):
+        age_sec = time.time() - float(data.get("updated_epoch") or 0.0)
+        if age_sec > EVAL_JOB_STALE_SEC:
+            data = dict(data)
+            data["ok"] = False
+            data["status"] = "error"
+            data["stage"] = "Timed out"
+            data["active_row_id"] = None
+            data["estimated_remaining_sec"] = 0.0
+            data["error"] = "Eval worker timed out — click Run 30s eval to retry."
+    return data
+
+
+def read_eval_file_bytes(eval_id: str, file_name: str, root: Optional[Path] = None) -> Optional[Tuple[bytes, str, str]]:
+    if not is_valid_eval_id(eval_id) or not RENDER_FILE_RE.match(str(file_name or "")):
+        return None
+    edir = _find_eval_dir_for_id(eval_id, root=root)
+    if edir is None:
+        return None
+    resolved_dir = edir.resolve()
+    target = (edir / file_name).resolve()
+    if target.parent != resolved_dir or not target.is_file():
+        return None
+    media_type = (
+        "audio/wav"
+        if file_name.endswith(".wav")
+        else ("application/json" if file_name.endswith(".json") else "audio/mpeg")
+    )
+    return target.read_bytes(), media_type, file_name
+
+
+def list_recent_eval_runs(limit: int = 12, root: Optional[Path] = None) -> dict:
+    base = root or models_root()
+    evals_dir = base / "evals"
+    runs: List[dict] = []
+    if evals_dir.exists():
+        try:
+            dirs = sorted([d for d in evals_dir.iterdir() if d.is_dir()], key=lambda p: p.name, reverse=True)
+        except OSError:
+            dirs = []
+        for edir in dirs[: max(1, min(30, int(limit or 12)))]:
+            meta_file = edir / "metadata.json"
+            if not meta_file.exists():
+                continue
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(meta, dict) or not meta.get("eval_id"):
+                continue
+            st = str(meta.get("status") or "ready")
+            if st in ("queued", "running") and (time.time() - float(meta.get("updated_epoch") or 0.0)) > EVAL_JOB_STALE_SEC:
+                st = "error"
+            runs.append({
+                "eval_id": meta["eval_id"],
+                "status": st,
+                "stage": meta.get("stage", ""),
+                "completed_rows": int(meta.get("completed_rows") or 0),
+                "total_rows": int(meta.get("total_rows") or 0),
+                "duration_sec": meta.get("duration_sec", 30.0),
+                "created_at": meta.get("created_at", ""),
+                "updated_at": meta.get("updated_at", ""),
+            })
+
+    active_eval_id = next((r["eval_id"] for r in runs if r["status"] in ("queued", "running")), None)
+    latest_ready_eval_id = next((r["eval_id"] for r in runs if r["status"] == "ready" and r["completed_rows"] > 0), None)
+    return {
+        "ok": True,
+        "active_eval_id": active_eval_id,
+        "latest_ready_eval_id": latest_ready_eval_id,
+        "runs": runs,
+    }
+
+
+def execute_eval_suite_job(
+    eval_id: str,
+    request: dict,
+    *,
+    root: Optional[Path] = None,
+    volume: Any = None,
+) -> dict:
+    """Run 21-clip 30s ACE-Step 1.5 3-sweep eval suite on L4 GPU, streaming rows to `/models/evals/<eval_id>/`."""
+    base = root or models_root()
+    reload_volume_safe(volume, min_interval_sec=0.0)
+    clean_eval = sanitize_eval_request(request)
+    manifest = load_manifest()
+
+    existing = read_eval_status(eval_id, root=base)
+    rows = list(existing["rows"]) if existing and isinstance(existing.get("rows"), list) and existing["rows"] else build_eval_suite_plan(
+        manifest, sweeps=clean_eval["sweeps"], duration_sec=clean_eval["duration_sec"]
+    )
+    created_at = (existing or {}).get("created_at") or utc_now_iso()
+    edir = _find_eval_dir_for_id(eval_id, root=base)
+    if edir is None:
+        edir = base / "evals" / f"{_compact_ts_from_iso(created_at)}_{eval_id.strip()}"
+    edir.mkdir(parents=True, exist_ok=True)
+
+    measured_times: List[float] = []
+
+    def _avg_sec() -> float:
+        return sum(measured_times) / len(measured_times) if measured_times else 7.5
+
+    try:
+        if os.environ.get("STUDIO_SYNTH_FALLBACK") == "1":
+            ready_set = set(list_ready_profiles(base))
+            with tempfile.TemporaryDirectory() as td:
+                tdir = Path(td)
+                for idx, row in enumerate(rows):
+                    row["status"] = "running"
+                    write_eval_status(
+                        eval_id,
+                        status="running",
+                        stage=f"Rendering {idx + 1}/{len(rows)}: {row['style_label']}…",
+                        rows=rows,
+                        sweeps=clean_eval["sweeps"],
+                        duration_sec=clean_eval["duration_sec"],
+                        active_row_id=row["row_id"],
+                        avg_clip_sec=0.4,
+                        created_at=created_at,
+                        root=base,
+                        volume=volume,
+                    )
+                    t0 = time.monotonic()
+                    synth_sec = float(min(clean_eval["duration_sec"], 4.0))
+                    root_hz = 130.81 + (idx % 7) * 18.5 + (8.0 if row["input_mode"] == "ref_track" else 0.0)
+                    uri = synth_warm_chord_wav_data_uri(root_hz, int(row["bpm"]), seconds=synth_sec, sr=22050)
+                    raw_wav, _ = _strip_data_uri_b64(uri)
+                    assert raw_wav is not None
+                    tmp_wav = tdir / f"synth_{idx + 1:02d}.wav"
+                    tmp_wav.write_bytes(raw_wav)
+                    stem = edir / f"{row['row_index']:02d}_{row['sweep_short']}_{row['slice_id']}"
+                    final_file, exact_sec, peaks = encode_wav_file_to_eval_asset(tmp_wav, stem)
+                    row["status"] = "ready"
+                    row["duration_sec"] = exact_sec
+                    row["render_sec"] = round(max(0.05, time.monotonic() - t0), 2)
+                    row["pretrained_lora"] = row["slice_id"] in ready_set
+                    row["file_name"] = final_file.name
+                    row["peaks"] = peaks
+                    measured_times.append(row["render_sec"])
+                    write_eval_status(
+                        eval_id,
+                        status="running",
+                        stage=f"Rendered {idx + 1}/{len(rows)} clips…",
+                        rows=rows,
+                        sweeps=clean_eval["sweeps"],
+                        duration_sec=clean_eval["duration_sec"],
+                        active_row_id=rows[idx + 1]["row_id"] if (idx + 1) < len(rows) else None,
+                        avg_clip_sec=_avg_sec(),
+                        created_at=created_at,
+                        root=base,
+                        volume=volume,
+                    )
+
+            return write_eval_status(
+                eval_id,
+                status="ready",
+                stage=f"All {len(rows)} eval clips ready.",
+                rows=rows,
+                sweeps=clean_eval["sweeps"],
+                duration_sec=clean_eval["duration_sec"],
+                active_row_id=None,
+                avg_clip_sec=_avg_sec(),
+                created_at=created_at,
+                root=base,
+                volume=volume,
+            )
+
+        import torch
+        from acestep.pipeline_ace_step import ACEStepPipeline
+
+        os.environ["HF_HOME"] = str(base / "hf_cache")
+        (base / "hf_cache").mkdir(parents=True, exist_ok=True)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        # 1. Auto-train any missing ACE-Step LoRAs (e.g. lucid_crystal_temple) so all 6 styles evaluate authentically!
+        missing_loras = _missing_eval_ace_loras(rows, base)
+        if missing_loras:
+            catalog = catalog_training_tracks(manifest)
+            track_wavs = ingest_missing_tracks_from_urls(manifest, root=base, volume=volume, force=False)
+            slices_by_id = {s["id"]: s for s in manifest.get("lora_slices") or []}
+            for m_idx, m_sid in enumerate(missing_loras, start=1):
+                sl = slices_by_id.get(m_sid)
+                if not sl:
+                    continue
+                pdir = base / "profiles" / m_sid
+                pdir.mkdir(parents=True, exist_ok=True)
+                rem_train = max(0, len(missing_loras) - m_idx) * 85.0
+                write_eval_status(
+                    eval_id,
+                    status="running",
+                    stage=f"Auto-training {sl['name']} LoRA ({m_idx}/{len(missing_loras)})…",
+                    rows=rows,
+                    sweeps=clean_eval["sweeps"],
+                    duration_sec=clean_eval["duration_sec"],
+                    active_row_id=rows[0]["row_id"] if rows else None,
+                    avg_clip_sec=7.5,
+                    auto_train_remaining_sec=rem_train + 80.0,
+                    created_at=created_at,
+                    root=base,
+                    volume=volume,
+                )
+                windows = build_slice_windows(sl, track_wavs, catalog, max_windows=36)
+                if windows:
+                    if not (pdir / "style_bank.pt").exists():
+                        extract_clap_style_bank(sl, windows, pdir, device=device)
+                    train_ace_step_profile_lora(sl, windows, pdir, device=device, steps_scale=1.0)
+                    if volume is not None and hasattr(volume, "commit"):
+                        volume.commit()
+
+        # 2. Load ACE-Step 1.5 once into L4 GPU VRAM and decode Flowing Wave 27 reference window once
+        write_eval_status(
+            eval_id,
+            status="running",
+            stage="Loading ACE-Step 1.5 onto L4 GPU…",
+            rows=rows,
+            sweeps=clean_eval["sweeps"],
+            duration_sec=clean_eval["duration_sec"],
+            active_row_id=rows[0]["row_id"] if rows else None,
+            avg_clip_sec=7.5,
+            created_at=created_at,
+            root=base,
+            volume=volume,
+        )
+        if "ace_step_pipe" not in _MODEL_RAM_CACHE:
+            ckpt_dir = str(base / "hf_cache" / "ace_step")
+            p = ACEStepPipeline(checkpoint_dir=ckpt_dir, dtype="bfloat16" if device == "cuda" else "float32")
+            p.load_checkpoint(p.checkpoint_dir)
+            _MODEL_RAM_CACHE["ace_step_pipe"] = p
+        ace_pipe = _MODEL_RAM_CACHE["ace_step_pipe"]
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            fw_ref_req = {
+                "slice_id": "flowing_wave_27",
+                "input_mode": "ref_track",
+                "prompt": "",
+                "bpm": 118,
+                "duration_sec": 30,
+                "reference_track": {
+                    "id": "flowing_wave_27",
+                    "title": "Flowing Wave 27",
+                    "stream_url": "https://github.com/BillTribble/music-map/releases/download/audio-streams-v1/ecstatic_wave_1_v33.m4a",
+                    "window_start_sec": 62,
+                    "window_sec": 20,
+                },
+            }
+            fw_ref_wav = _resolve_reference_wav_for_request(fw_ref_req, manifest, tdir, base)
+
+            for idx, row in enumerate(rows):
+                sid = row["slice_id"]
+                row["status"] = "running"
+                write_eval_status(
+                    eval_id,
+                    status="running",
+                    stage=f"Rendering {idx + 1}/{len(rows)}: {row['style_label']}…",
+                    rows=rows,
+                    sweeps=clean_eval["sweeps"],
+                    duration_sec=clean_eval["duration_sec"],
+                    active_row_id=row["row_id"],
+                    avg_clip_sec=_avg_sec(),
+                    created_at=created_at,
+                    root=base,
+                    volume=volume,
+                )
+                t0 = time.monotonic()
+                ace_lora_dir = base / "profiles" / sid / "ace_step_lora"
+                ace_lora_ready = sid != "none_base" and (ace_lora_dir / "pytorch_lora_weights.safetensors").exists()
+                if not ace_lora_ready and getattr(ace_pipe, "lora_path", "none") != "none":
+                    try:
+                        ace_pipe.ace_step_transformer.unload_lora()
+                    except Exception:
+                        pass
+                    ace_pipe.lora_path = "none"
+
+                cond_prompt = _compose_conditioned_prompt(
+                    {"slice_id": sid, "prompt": row["prompt"], "bpm": row["bpm"]},
+                    manifest,
+                )
+                use_ref = bool(row["input_mode"] == "ref_track" and fw_ref_wav is not None and fw_ref_wav.exists())
+                tmp_out_wav = tdir / f"eval_row_{row['row_index']:02d}.wav"
+                ace_pipe(
+                    format="wav",
+                    audio_duration=float(clean_eval["duration_sec"]),
+                    prompt=cond_prompt,
+                    lyrics="[inst]",
+                    infer_step=35,
+                    guidance_scale=15.0,
+                    scheduler_type="euler",
+                    cfg_type="apg",
+                    omega_scale=10.0,
+                    lora_name_or_path=str(ace_lora_dir) if ace_lora_ready else "none",
+                    lora_weight=0.85 if ace_lora_ready else 1.0,
+                    audio2audio_enable=use_ref,
+                    ref_audio_strength=0.45,
+                    ref_audio_input=str(fw_ref_wav) if use_ref else None,
+                    save_path=str(tmp_out_wav),
+                )
+                if not ace_lora_ready:
+                    ace_pipe.lora_path = "none"
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+                stem = edir / f"{row['row_index']:02d}_{row['sweep_short']}_{sid}"
+                final_file, exact_sec, peaks = encode_wav_file_to_eval_asset(tmp_out_wav, stem)
+                row["status"] = "ready"
+                row["duration_sec"] = exact_sec
+                row["render_sec"] = round(max(0.1, time.monotonic() - t0), 2)
+                row["pretrained_lora"] = ace_lora_ready
+                row["file_name"] = final_file.name
+                row["peaks"] = peaks
+                measured_times.append(row["render_sec"])
+
+                write_eval_status(
+                    eval_id,
+                    status="running",
+                    stage=f"Rendered {idx + 1}/{len(rows)} clips…",
+                    rows=rows,
+                    sweeps=clean_eval["sweeps"],
+                    duration_sec=clean_eval["duration_sec"],
+                    active_row_id=rows[idx + 1]["row_id"] if (idx + 1) < len(rows) else None,
+                    avg_clip_sec=_avg_sec(),
+                    created_at=created_at,
+                    root=base,
+                    volume=volume,
+                )
+
+        return write_eval_status(
+            eval_id,
+            status="ready",
+            stage=f"All {len(rows)} eval clips ready.",
+            rows=rows,
+            sweeps=clean_eval["sweeps"],
+            duration_sec=clean_eval["duration_sec"],
+            active_row_id=None,
+            avg_clip_sec=_avg_sec(),
+            created_at=created_at,
+            root=base,
+            volume=volume,
+        )
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        write_eval_status(
+            eval_id,
+            status="error",
+            stage="Eval suite failed.",
+            rows=rows,
+            sweeps=clean_eval["sweeps"],
+            duration_sec=clean_eval["duration_sec"],
+            active_row_id=None,
+            avg_clip_sec=_avg_sec(),
+            created_at=created_at,
             error=err_msg,
             root=base,
             volume=volume,
@@ -2349,6 +3206,17 @@ if modal is not None:
     def render_audition(request: dict) -> dict:
         """Serverless 4-lane audition worker on NVIDIA L4 (loads pre-trained Volume adapters, scales to 0 idle)."""
         return render_audition_local_or_gpu(request, volume=models_volume)
+
+    @app.function(
+        image=studio_image,
+        gpu="L4",
+        volumes={"/models": models_volume},
+        scaledown_window=120,
+        timeout=1800,
+    )
+    def run_eval_suite_job(eval_id: str, request: dict) -> dict:
+        """Async L4 worker running the 21-clip 30s ACE-Step 3-sweep eval suite onto `/models/evals/<eval_id>/`."""
+        return execute_eval_suite_job(eval_id, request, volume=models_volume)
 
     @app.function(
         image=gateway_image,
@@ -2541,13 +3409,14 @@ if modal is not None:
 
                     def _init_job() -> dict:
                         cleanup_old_generate_jobs()
+                        first_lid = (clean.get("enabled_lanes") or [LANE_DEFS[0]["lane_id"]])[0]
                         return write_generate_job_status(
                             job_id,
                             status="queued",
                             stage="Waking L4 GPU…",
                             clean_req=clean,
                             lanes=[],
-                            active_lane_id=LANE_DEFS[0]["lane_id"],
+                            active_lane_id=first_lid,
                             volume=None,
                         )
 
@@ -2558,6 +3427,159 @@ if modal is not None:
 
                 result = await _call_modal_aio(render_audition.remote, clean)
                 return result
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+
+        @web_app.post("/eval/run")
+        async def eval_run(req: FastAPIRequest):
+            denied = _check_auth(req)
+            if denied is not None:
+                return denied
+            try:
+                raw = await req.body()
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except Exception:
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+            clean_eval = sanitize_eval_request(body)
+            force_new = bool(body.get("force", False))
+            try:
+                await _reload_volume_async(models_volume, 0.8)
+                if not force_new:
+                    recent_info = await asyncio.to_thread(list_recent_eval_runs, 5)
+                    active_id = recent_info.get("active_eval_id")
+                    if active_id:
+                        active_st = await asyncio.to_thread(read_eval_status, active_id)
+                        if active_st and (time.time() - float(active_st.get("updated_epoch") or 0.0)) < 240:
+                            active_st = dict(active_st)
+                            active_st["already_running"] = True
+                            return active_st
+
+                eval_id = make_eval_id()
+                queued_eval = await asyncio.to_thread(init_eval_suite_bundle, eval_id, clean_eval)
+                await _commit_volume_async(models_volume)
+                await _call_modal_aio(run_eval_suite_job.spawn, eval_id=eval_id, request=clean_eval)
+                return queued_eval
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+
+        @web_app.get("/eval/status")
+        @web_app.get("/eval/status/{eval_id_path}")
+        async def eval_status(req: FastAPIRequest, eval_id_path: str = ""):
+            denied = _check_auth(req)
+            if denied is not None:
+                return denied
+            eval_id = str(eval_id_path or req.query_params.get("eval_id") or "").strip()
+            if not is_valid_eval_id(eval_id):
+                return JSONResponse({"ok": False, "error": "Invalid or missing eval_id."}, status_code=400)
+            try:
+                await _reload_volume_async(models_volume, 0.8)
+                ev = await asyncio.to_thread(read_eval_status, eval_id)
+                if ev is None:
+                    return JSONResponse({"ok": False, "error": "Eval suite not found."}, status_code=404)
+                return ev
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+
+        @web_app.get("/eval/recent")
+        async def eval_recent(req: FastAPIRequest):
+            denied = _check_auth(req)
+            if denied is not None:
+                return denied
+            try:
+                limit = int(req.query_params.get("limit") or 12)
+            except (TypeError, ValueError):
+                limit = 12
+            try:
+                await _reload_volume_async(models_volume, 1.0)
+                return await asyncio.to_thread(list_recent_eval_runs, limit)
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+
+        @web_app.get("/eval/file")
+        async def eval_file(req: FastAPIRequest):
+            denied = _check_auth(req)
+            if denied is not None:
+                return denied
+            eval_id = str(req.query_params.get("eval_id") or "").strip()
+            file_name = str(req.query_params.get("file") or "").strip()
+            if not is_valid_eval_id(eval_id) or not RENDER_FILE_RE.match(file_name):
+                return JSONResponse({"ok": False, "error": "Invalid eval_id or file parameter."}, status_code=400)
+            try:
+                await _reload_volume_async(models_volume, 1.0)
+                found = await asyncio.to_thread(read_eval_file_bytes, eval_id, file_name)
+                if found is None:
+                    return JSONResponse({"ok": False, "error": "Eval audio file not found."}, status_code=404)
+                raw_bytes, media_type, safe_name = found
+                return Response(
+                    content=raw_bytes,
+                    media_type=media_type,
+                    headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+                )
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+
+        @web_app.post("/eval/zip")
+        async def eval_zip(req: FastAPIRequest):
+            denied = _check_auth(req)
+            if denied is not None:
+                return denied
+            try:
+                raw = await req.body()
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except Exception:
+                return JSONResponse({"ok": False, "error": "Invalid JSON body."}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"ok": False, "error": "JSON object expected."}, status_code=400)
+            eval_id = str(body.get("eval_id") or "").strip()
+            if not is_valid_eval_id(eval_id):
+                return JSONResponse({"ok": False, "error": "Invalid eval_id parameter."}, status_code=400)
+            wanted_ids = body.get("row_ids")
+            wanted_set = {str(x) for x in wanted_ids} if isinstance(wanted_ids, list) and wanted_ids else None
+
+            def _build_zip() -> Optional[bytes]:
+                import zipfile
+
+                st = read_eval_status(eval_id)
+                if st is None:
+                    return None
+                rows = [
+                    r for r in (st.get("rows") or [])
+                    if r.get("status") == "ready"
+                    and r.get("file_name")
+                    and (wanted_set is None or r.get("row_id") in wanted_set)
+                ]
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                    manifest_doc = {
+                        "eval_id": eval_id,
+                        "exported_count": len(rows),
+                        "rows": [
+                            {k: v for k, v in r.items() if k != "audio_url"}
+                            for r in rows
+                        ],
+                    }
+                    zf.writestr("eval_manifest.json", json.dumps(manifest_doc, indent=2))
+                    for r in rows:
+                        fname = str(r.get("file_name") or "")
+                        if not RENDER_FILE_RE.match(fname):
+                            continue
+                        found = read_eval_file_bytes(eval_id, fname)
+                        if found is not None:
+                            zf.writestr(found[2], found[0])
+                return buf.getvalue()
+
+            try:
+                await _reload_volume_async(models_volume, 1.0)
+                zip_bytes = await asyncio.to_thread(_build_zip)
+                if zip_bytes is None:
+                    return JSONResponse({"ok": False, "error": "Eval run not found."}, status_code=404)
+                return Response(
+                    content=zip_bytes,
+                    media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{eval_id}.zip"'},
+                )
             except Exception as exc:
                 return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
 

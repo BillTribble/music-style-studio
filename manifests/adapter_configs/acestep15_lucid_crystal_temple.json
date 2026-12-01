@@ -1,0 +1,31 @@
+{
+  "adapter_id": "acestep15_lucid_crystal_temple",
+  "engine": "ace_step_1_5",
+  "engine_label": "ACE-Step 1.5 (SFT)",
+  "slice_id": "lucid_crystal_temple",
+  "slice_name": "Lucid Crystal Temple",
+  "track_count": 4,
+  "duration_sec": 1265.33,
+  "duration_label": "21:05",
+  "lossless_summary": "4 / 4 lossless (.wav / .flac)",
+  "track_ids": [
+    "lucid_crystal_1",
+    "lucid_crystal_2",
+    "lucid_crystal_3",
+    "lucid_crystal_4"
+  ],
+  "sample_rate_hz": 48000,
+  "window_sec": 25,
+  "lora": {
+    "type": "lokr",
+    "rank_dim": 32,
+    "alpha": 32,
+    "learning_rate": 0.0001,
+    "max_steps": 350,
+    "random_crop": true,
+    "section_aware_captions": false
+  },
+  "supported_targets": [
+    "modal"
+  ]
+}

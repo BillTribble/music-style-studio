@@ -321,8 +321,156 @@ def main() -> None:
         r_502 = client.post("/generate", headers=headers, json={"slice_id": "psychedailies"})
         assert r_502.status_code == 502
         assert r_502.headers.get("access-control-allow-origin") == "https://billtribble.github.io"
+        mod.render_audition.raise_exc = None
 
-    print("ALL 10 ASYNC & PERSISTENCE SUITE CHECKS PASSED!")
+        # 11. Manifest & zero-mulch invariants: Flowing Wave 27 ref, Lucid Crystal Temple style, 30s default, 0 audioldm2
+        worker_src = (REPO_ROOT / "backends" / "modal_worker.py").read_text(encoding="utf-8")
+        assert "audioldm2" not in worker_src.lower(), "16 kHz audioldm2 fallback must be completely removed"
+        manifest = mod.load_manifest()
+        assert mod.sanitize_generation_request({})["duration_sec"] == 30
+        picker_ids = {t["id"] for t in manifest["picker_tracks"]}
+        assert "flowing_wave_27" in picker_ids, "Flowing Wave 27 must be in picker_tracks"
+        slice_ids = [s["id"] for s in manifest["lora_slices"]]
+        assert "lucid_crystal_temple" in slice_ids and len(slice_ids) == 6, slice_ids
+        preset_ids = {p["id"] for p in manifest["prompt_presets"]}
+        assert "flowing_wave_arc" in preset_ids and "crystal_temple_bells" in preset_ids, preset_ids
+
+        # 12. Per-model enabled_lanes checkboxes + honest HF_TOKEN notice for Stable Audio Open
+        os.environ.pop("HF_TOKEN", None)
+        os.environ["STUDIO_SIMULATE_MISSING_HF_TOKEN"] = "1"
+        r_subset = client.post(
+            "/generate",
+            headers=headers,
+            json={
+                "slice_id": "lucid_crystal_temple",
+                "duration_sec": 30,
+                "enabled_lanes": ["lane_1_acestep_lora", "lane_2_stable_audio_lora"],
+            },
+        )
+        os.environ.pop("STUDIO_SIMULATE_MISSING_HF_TOKEN", None)
+        assert r_subset.status_code == 200, r_subset.text
+        sub_json = r_subset.json()
+        assert [l["lane_id"] for l in sub_json["lanes"]] == [
+            "lane_1_acestep_lora",
+            "lane_2_stable_audio_lora",
+        ]
+        lane2 = sub_json["lanes"][1]
+        assert lane2["needs_hf_token"] is True
+        assert lane2.get("audio_url") in (None, "")
+        assert "HF_TOKEN" in lane2.get("notice", "")
+
+        # 13. Incremental pre-train readiness detection (5/6 ready -> only lucid_crystal_temple pending)
+        for sid in slice_ids:
+            if sid == "lucid_crystal_temple":
+                continue
+            pdir = Path(td) / "profiles" / sid
+            (pdir / "ace_step_lora").mkdir(parents=True, exist_ok=True)
+            (pdir / "musicgen_lora").mkdir(parents=True, exist_ok=True)
+            (pdir / "style_bank.pt").write_bytes(b"pt")
+            (pdir / "ace_step_lora" / "pytorch_lora_weights.safetensors").write_bytes(b"st")
+            (pdir / "musicgen_lora" / "adapter_config.json").write_text("{}", encoding="utf-8")
+            assert mod.is_profile_pretrained(Path(td), sid) is True
+        assert mod.is_profile_pretrained(Path(td), "lucid_crystal_temple") is False
+        pt_stat = client.get("/pretrain/status", headers=headers).json()["pretrain"]
+        assert len(pt_stat["profiles_completed"]) == 5 and pt_stat["profiles_total"] == 6, pt_stat
+        assert pt_stat["estimated_remaining_sec"] == 115, pt_stat
+
+        # 14. Eval Suite auth & security guards
+        assert client.get("/eval/recent").status_code == 401
+        assert client.get("/eval/status?eval_id=eval_1234567890_abcdef").status_code == 401
+        assert client.post("/eval/run", json={}).status_code == 401
+        assert client.get("/eval/file?eval_id=eval_1234567890_abcdef&file=a.wav").status_code == 401
+        assert client.post("/eval/zip", json={"eval_id": "eval_1234567890_abcdef"}).status_code == 401
+        assert client.get("/eval/status?eval_id=../../etc/passwd", headers=headers).status_code == 400
+        assert client.get("/eval/file?eval_id=eval_1234567890_abcdef&file=../../etc/passwd", headers=headers).status_code == 400
+
+        # 15. Full 21-row ACE-Step 3-Sweep Batch Eval Suite spawn, progressive execution, status, file & filtered ZIP
+        eval_plan = mod.build_eval_suite_plan(manifest, duration_sec=30.0)
+        assert len(eval_plan) == 21, len(eval_plan)
+        sweeps_count = {}
+        for row in eval_plan:
+            sweeps_count[row["sweep_id"]] = sweeps_count.get(row["sweep_id"], 0) + 1
+            assert row["target_duration_sec"] == 30.0
+        assert sweeps_count == {
+            "flowing_wave_prompt": 7,
+            "flowing_wave_ref": 7,
+            "matched_style_prompt": 7,
+        }, sweeps_count
+        crystal_matched = [
+            r for r in eval_plan
+            if r["sweep_id"] == "matched_style_prompt" and r["slice_id"] == "lucid_crystal_temple"
+        ]
+        assert len(crystal_matched) == 1 and "crystal" in crystal_matched[0]["prompt"].lower(), crystal_matched
+
+        r_eval_spawn = client.post("/eval/run", headers=headers, json={"duration_sec": 30})
+        assert r_eval_spawn.status_code == 200, r_eval_spawn.text
+        eval_q = r_eval_spawn.json()
+        eval_id = eval_q["eval_id"]
+        assert eval_q["status"] == "queued"
+        assert eval_q["total_rows"] == 21
+        assert eval_q["completed_rows"] == 0
+        assert eval_q["estimated_remaining_sec"] > 0
+        assert mod.run_eval_suite_job.spawn.aio_calls == 1
+        assert mod.run_eval_suite_job.spawn.sync_calls == 0
+
+        # Execute the spawned eval worker and verify progressive row streaming + countdown calibration
+        eval_snaps = []
+        orig_eval_write = mod.write_eval_status
+
+        def spy_eval_write(eid, **kw):
+            out = orig_eval_write(eid, **kw)
+            eval_snaps.append((out["status"], out["completed_rows"], out["estimated_remaining_sec"]))
+            return out
+
+        mod.write_eval_status = spy_eval_write
+        try:
+            _, eval_spawn_kw = mod.run_eval_suite_job.spawn_records[0]
+            mod.execute_eval_suite_job(
+                eval_spawn_kw["eval_id"],
+                eval_spawn_kw["request"],
+                volume=mod.models_volume,
+            )
+        finally:
+            mod.write_eval_status = orig_eval_write
+
+        completed_seq = [s[1] for s in eval_snaps]
+        assert 0 in completed_seq and 1 in completed_seq and 10 in completed_seq and 21 in completed_seq
+        assert eval_snaps[-1][0] == "ready" and eval_snaps[-1][2] == 0.0
+
+        r_eval_done = client.get(f"/eval/status?eval_id={eval_id}", headers=headers)
+        assert r_eval_done.status_code == 200
+        eval_done = r_eval_done.json()
+        assert eval_done["status"] == "ready"
+        assert eval_done["completed_rows"] == 21
+        assert len(eval_done["rows"]) == 21
+        first_row = eval_done["rows"][0]
+        assert first_row["status"] == "ready" and first_row["file_name"]
+
+        r_eval_file = client.get(
+            f"/eval/file?eval_id={eval_id}&file={first_row['file_name']}",
+            headers=headers,
+        )
+        assert r_eval_file.status_code == 200 and len(r_eval_file.content) > 100
+
+        # Filtered ZIP bundle download (only 2 kept/starred rows)
+        kept_ids = [eval_done["rows"][0]["row_id"], eval_done["rows"][7]["row_id"]]
+        r_zip = client.post(
+            "/eval/zip",
+            headers=headers,
+            json={"eval_id": eval_id, "row_ids": kept_ids},
+        )
+        assert r_zip.status_code == 200
+        import zipfile
+        with zipfile.ZipFile(io.BytesIO(r_zip.content), "r") as zf:
+            names = zf.namelist()
+            wav_entries = [n for n in names if n.endswith(".wav") or n.endswith(".mp3")]
+            assert len(wav_entries) == 2 and "eval_manifest.json" in names, names
+
+        r_eval_recent = client.get("/eval/recent", headers=headers).json()
+        assert r_eval_recent["latest_ready_eval_id"] == eval_id
+        assert len(r_eval_recent["runs"]) >= 1
+
+    print("ALL 15 ASYNC, INCREMENTAL PRETRAIN & 21-ROW EVAL SUITE CHECKS PASSED!")
 
 
 if __name__ == "__main__":

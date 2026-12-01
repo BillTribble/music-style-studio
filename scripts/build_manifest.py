@@ -159,9 +159,50 @@ def build_manifest(music_map_dir: Path) -> dict:
     for t in tracks:
         by_era.setdefault(t["era"], []).append(t)
 
-    # 1. Clean Finished / Released Track Picker
+    # 1. Clean Finished / Released Track Picker (including Ecstatic Wave core masters: Flowing Wave 27, Great Spirit, Arcadian Sunrise)
     picker_albums = []
     picker_tracks = []
+
+    ew_tracks = []
+    fw_raw = by_id["ecstatic_wave_1"]
+    fw_ser = serialize_track(fw_raw, rc_mod, album_override="Ecstatic Wave", group_override="recent_released")
+    fw_ser["id"] = "flowing_wave_27"
+    fw_ser["title"] = "Flowing Wave 27"
+    fw_ser["era"] = "ecstatic_wave"
+    fw_ser["release_date"] = "2026-11-16"
+    fw_ser["release_year"] = 2026
+    fw_ser["default_in_picker"] = True
+    fw_ser["released"] = True
+    fw_ser["track_num"] = 1
+    fw_ser["has_lossless"] = True
+    ew_tracks.append(fw_ser)
+
+    for extra_num, extra_tid in ((2, "ecstatic_wave_4"), (3, "sketches_2026_1")):
+        ex_ser = serialize_track(by_id[extra_tid], rc_mod, album_override="Ecstatic Wave", group_override="recent_released")
+        ex_ser["era"] = "ecstatic_wave"
+        ex_ser["release_date"] = "2026-11-16"
+        ex_ser["release_year"] = 2026
+        ex_ser["default_in_picker"] = True
+        ex_ser["released"] = True
+        ex_ser["track_num"] = extra_num
+        ex_ser["has_lossless"] = True
+        ew_tracks.append(ex_ser)
+
+    ew_dur = sum(x["duration_sec"] for x in ew_tracks)
+    picker_albums.append({
+        "id": "ecstatic_wave",
+        "album": "Ecstatic Wave",
+        "release_date": "2026-11-16",
+        "release_year": 2026,
+        "group": "recent_released",
+        "default_enabled": True,
+        "platforms": ["Lossless Master", "Music Map"],
+        "track_count": len(ew_tracks),
+        "duration_sec": round(ew_dur, 2),
+        "duration_label": fmt_mmss(ew_dur),
+    })
+    picker_tracks.extend(ew_tracks)
+
     era_order = ["lucid_crystal", "spirit_guides", "le_garage", "psychedailies", "nihon_forever"]
     for era in era_order:
         meta = RELEASE_ALBUM_META[era]
@@ -182,7 +223,7 @@ def build_manifest(music_map_dir: Path) -> dict:
         })
         picker_tracks.extend(era_tracks)
 
-    # 2. Locked 5 LoRA Slices (with Flowing wave 27.flac = 2123.70s lossless)
+    # 2. Locked 6 LoRA Slices (with Flowing wave 27.flac = 2123.70s lossless + dedicated Lucid Crystal Temple)
     sg_tracks = sorted(by_era["spirit_guides"], key=lambda x: x["id"])
     lc_tracks = sorted(by_era["lucid_crystal"], key=lambda x: x["id"])
     lg_tracks = sorted(by_era["le_garage"], key=lambda x: x["id"])
@@ -236,6 +277,26 @@ def build_manifest(music_map_dir: Path) -> dict:
                 "steps_stable_audio": 300,
                 "lr": 8e-5,
                 "notes": "Lower rank (dim=12) + early-stopping + section-specific captions across the 35m 24s arc so it learns synth/drum/reverb timbre without memorising one chord loop.",
+            },
+        },
+        {
+            "id": "lucid_crystal_temple",
+            "name": "Lucid Crystal Temple",
+            "short_name": "Crystal Temple",
+            "subtitle": "2026 meditative crystal bell & ambient sanctuary album",
+            "track_count": len(lc_tracks),
+            "duration_sec": round(lc_dur, 2),
+            "duration_label": fmt_mmss(lc_dur),
+            "lossless_summary": "4 / 4 lossless (.wav / .flac)",
+            "track_ids": [t["id"] for t in lc_tracks],
+            "training_recipe": {
+                "window_sec": 25,
+                "rank_dim": 32,
+                "alpha": 32,
+                "steps_ace_step": 350,
+                "steps_stable_audio": 500,
+                "lr": 1e-4,
+                "notes": "Shimmering microtonal crystal bell harmonics, warm sub-bass foundation, resonant sanctuary pads, and ceremonial space.",
             },
         },
         {
@@ -414,10 +475,17 @@ def build_manifest(music_map_dir: Path) -> dict:
         },
         {
             "id": "crystal_temple_bells",
-            "label": "Crystal bells",
-            "slice_id": "latest_core_mix",
+            "label": "Crystal Temple",
+            "slice_id": "lucid_crystal_temple",
             "bpm": 108,
             "prompt": "Shimmering microtonal crystal bell harmonics, warm sub-bass foundation, gentle ceremonial pulse, wide sanctuary reverb",
+        },
+        {
+            "id": "core_mix_blend",
+            "label": "Core Mix",
+            "slice_id": "latest_core_mix",
+            "bpm": 112,
+            "prompt": "Meditative ecstatic groove, warm sub-bass pulse, nocturnal ambient vocal pads, shimmering crystal overtones, spacious reverb",
         },
         {
             "id": "le_garage_ji",
@@ -435,7 +503,7 @@ def build_manifest(music_map_dir: Path) -> dict:
         },
     ]
     return {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "active_gpu_backend": "modal",
         "excluded_summary": {
             "total_music_map_tracks": len(payload["tracks"]),
@@ -458,8 +526,9 @@ def build_manifest(music_map_dir: Path) -> dict:
             {
                 "lane_id": "lane_1_acestep_lora",
                 "title": "ACE-Step 1.5",
-                "role": "",
-                "base_role": "",
+                "role": "48 kHz stereo LoRA",
+                "base_role": "48 kHz stereo",
+                "default_enabled": True,
                 "supports_prompt_only": True,
                 "supports_reference_audio": True,
                 "max_duration_sec": 600,
@@ -468,8 +537,9 @@ def build_manifest(music_map_dir: Path) -> dict:
             {
                 "lane_id": "lane_2_stable_audio_lora",
                 "title": "Stable Audio Open",
-                "role": "Instrumental",
-                "base_role": "Instrumental",
+                "role": "44.1 kHz stereo · HF_TOKEN",
+                "base_role": "44.1 kHz stereo · HF_TOKEN",
+                "default_enabled": False,
                 "supports_prompt_only": True,
                 "supports_reference_audio": True,
                 "max_duration_sec": 47,
@@ -477,9 +547,10 @@ def build_manifest(music_map_dir: Path) -> dict:
             },
             {
                 "lane_id": "lane_3_zero_shot_dual",
-                "title": "HeartMuLa",
-                "role": "",
-                "base_role": "",
+                "title": "MusicGen Melody (Zero-shot)",
+                "role": "32 kHz stereo reference",
+                "base_role": "32 kHz stereo reference",
+                "default_enabled": True,
                 "supports_prompt_only": True,
                 "supports_reference_audio": True,
                 "max_duration_sec": 240,
@@ -488,8 +559,9 @@ def build_manifest(music_map_dir: Path) -> dict:
             {
                 "lane_id": "lane_4_musicgen_style",
                 "title": "MusicGen-Style",
-                "role": "Instrumental",
-                "base_role": "Instrumental",
+                "role": "32 kHz stereo LoRA",
+                "base_role": "32 kHz stereo",
+                "default_enabled": True,
                 "supports_prompt_only": True,
                 "supports_reference_audio": True,
                 "max_duration_sec": 30,

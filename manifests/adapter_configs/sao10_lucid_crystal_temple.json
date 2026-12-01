@@ -1,0 +1,31 @@
+{
+  "adapter_id": "sao10_lucid_crystal_temple",
+  "engine": "stable_audio_open_1_0",
+  "engine_label": "Stable Audio Open 1.0",
+  "slice_id": "lucid_crystal_temple",
+  "slice_name": "Lucid Crystal Temple",
+  "track_count": 4,
+  "duration_sec": 1265.33,
+  "duration_label": "21:05",
+  "lossless_summary": "4 / 4 lossless (.wav / .flac)",
+  "track_ids": [
+    "lucid_crystal_1",
+    "lucid_crystal_2",
+    "lucid_crystal_3",
+    "lucid_crystal_4"
+  ],
+  "sample_rate_hz": 44100,
+  "window_sec": 25,
+  "lora": {
+    "type": "lora",
+    "rank_dim": 32,
+    "alpha": 32,
+    "learning_rate": 0.0001,
+    "max_steps": 500,
+    "random_crop": true,
+    "section_aware_captions": false
+  },
+  "supported_targets": [
+    "modal"
+  ]
+}

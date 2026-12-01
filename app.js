@@ -2,9 +2,20 @@
   const LS_ENDPOINT_KEY = 'studio_modal_endpoint';
   const LS_PASSKEY_KEY = 'studio_modal_passkey';
   const LS_ACTIVE_JOB_KEY = 'studio_active_job_id';
+  const LS_ENABLED_LANES_KEY = 'studio_enabled_lanes_v1';
+  const LS_EVAL_CURATION_KEY = 'studio_eval_curation_v1';
+  const LS_ACTIVE_EVAL_KEY = 'studio_active_eval_id';
+  const LS_ACTIVE_VIEW_KEY = 'studio_active_view_v1';
+
+  const DEFAULT_ENABLED_LANES = [
+    'lane_1_acestep_lora',
+    'lane_3_zero_shot_dual',
+    'lane_4_musicgen_style',
+  ];
 
   const state = {
     manifest: null,
+    activeView: 'audition', // 'audition' | 'eval'
     activeSliceId: 'psychedailies',
     activePresetId: 'psychedailies_breaks',
     modalEndpoint: '',
@@ -12,14 +23,20 @@
     modalErrorText: '',
     modalAuthError: false,
     pendingGenerateAfterSave: false,
+    pendingEvalAfterSave: false,
+    enabledLanes: new Set(DEFAULT_ENABLED_LANES),
     generating: false,
     generateStartedAt: 0,
+    generateLaneStartedAt: 0,
+    generateServerRemainingSec: null,
+    generateServerSyncAt: 0,
     generateTimerId: 0,
     generateRunToken: 0,
     generateJobId: null,
     generateJobStage: '',
     generateActiveLaneId: null,
     generateLanesCompleted: 0,
+    generateLanesTotal: 3,
     generateAutoPlayed: false,
     currentRunCreatedAt: '',
     currentRunSliceId: '',
@@ -45,9 +62,44 @@
     activeLaneId: null,
     rafId: 0,
     pretrainStatus: null,
+    pretrainSyncAt: 0,
+    pretrainCountdownTimerId: 0,
     pretrainPollTimerId: null,
     pretrainSubmitting: false,
+    // Eval suite state
+    evalId: null,
+    evalRunning: false,
+    evalStatus: 'idle',
+    evalStage: '',
+    evalRows: [],
+    evalCompletedRows: 0,
+    evalTotalRows: 21,
+    evalAvgClipSec: 7.5,
+    evalServerRemainingSec: 0,
+    evalPollSyncAt: 0,
+    evalActiveRenderRowId: null,
+    evalActiveRowStartedAt: 0,
+    evalTimerId: 0,
+    evalRunToken: 0,
+    evalRecentRuns: [],
+    evalRecentMenuOpen: false,
+    evalFilterView: 'active', // 'active' | 'starred' | 'all'
+    evalFilterSweep: 'all',
+    evalFilterStyle: 'all',
+    evalFilterRef: 'all',
+    evalCuration: { starred: {}, dismissed: {} },
+    evalAudioCache: {},
+    playingEvalRowId: null,
+    activeEvalRowId: null,
+    focusedEvalRowId: null,
   };
+
+  function getTotalStyleProfilesCount() {
+    if (state.manifest && Array.isArray(state.manifest.lora_slices) && state.manifest.lora_slices.length > 0) {
+      return state.manifest.lora_slices.length;
+    }
+    return 6;
+  }
 
   function loadStoredModalConfig() {
     try {
@@ -57,6 +109,50 @@
       state.modalEndpoint = '';
       state.modalPasskey = '';
     }
+    try {
+      const savedLanesRaw = localStorage.getItem(LS_ENABLED_LANES_KEY);
+      if (savedLanesRaw) {
+        const parsed = JSON.parse(savedLanesRaw);
+        if (Array.isArray(parsed)) {
+          state.enabledLanes = new Set(parsed.filter((x) => typeof x === 'string' && x));
+        }
+      }
+    } catch (_) {}
+    try {
+      const savedCurationRaw = localStorage.getItem(LS_EVAL_CURATION_KEY);
+      if (savedCurationRaw) {
+        const parsed = JSON.parse(savedCurationRaw);
+        if (parsed && typeof parsed === 'object') {
+          state.evalCuration = {
+            starred: parsed.starred && typeof parsed.starred === 'object' ? parsed.starred : {},
+            dismissed: parsed.dismissed && typeof parsed.dismissed === 'object' ? parsed.dismissed : {},
+          };
+        }
+      }
+    } catch (_) {}
+    try {
+      const savedView = localStorage.getItem(LS_ACTIVE_VIEW_KEY);
+      if (savedView === 'audition' || savedView === 'eval') {
+        state.activeView = savedView;
+      }
+      const urlParams = new URLSearchParams(window.location.search || '');
+      const urlView = urlParams.get('view');
+      if (urlView === 'audition' || urlView === 'eval') {
+        state.activeView = urlView;
+      }
+    } catch (_) {}
+  }
+
+  function persistEnabledLanes() {
+    try {
+      localStorage.setItem(LS_ENABLED_LANES_KEY, JSON.stringify(Array.from(state.enabledLanes)));
+    } catch (_) {}
+  }
+
+  function persistEvalCuration() {
+    try {
+      localStorage.setItem(LS_EVAL_CURATION_KEY, JSON.stringify(state.evalCuration));
+    } catch (_) {}
   }
 
   function isModalReady() {
@@ -85,6 +181,11 @@
     '/generate/status',
     '/generate/recent',
     '/generate/file',
+    '/eval/run',
+    '/eval/status',
+    '/eval/recent',
+    '/eval/file',
+    '/eval/zip',
     '/health',
     '/pretrain',
     '/pretrain/status',
@@ -119,11 +220,34 @@
     return url.toString();
   }
 
+  function buildEvalStatusUrl(baseEndpoint, evalId) {
+    const url = new URL(buildEndpointRouteUrl(baseEndpoint, '/eval/status'));
+    url.searchParams.set('eval_id', evalId);
+    return url.toString();
+  }
+
+  function buildEvalFileUrl(baseEndpoint, evalId, fileName) {
+    const url = new URL(buildEndpointRouteUrl(baseEndpoint, '/eval/file'));
+    url.searchParams.set('eval_id', evalId);
+    url.searchParams.set('file', fileName);
+    return url.toString();
+  }
+
   function fmtSec(sec) {
     const s = Math.max(0, Math.round(sec));
     const m = Math.floor(s / 60);
     const rem = s % 60;
     return m + ':' + String(rem).padStart(2, '0');
+  }
+
+  function formatCountdownSec(remSec) {
+    const n = Number(remSec);
+    if (!Number.isFinite(n) || n <= 1) return 'Finishing…';
+    const whole = Math.ceil(n);
+    if (whole < 60) return '~' + whole + 's left';
+    const m = Math.floor(whole / 60);
+    const s = whole % 60;
+    return s > 0 ? '~' + m + 'm ' + s + 's left' : '~' + m + 'm left';
   }
 
   function escapeHtml(str) {
@@ -137,7 +261,7 @@
   const SHORT_LANE_NAMES = {
     lane_1_acestep_lora: 'ACE-Step',
     lane_2_stable_audio_lora: 'Stable Audio',
-    lane_3_zero_shot_dual: 'HeartMuLa',
+    lane_3_zero_shot_dual: 'MusicGen Melody',
     lane_4_musicgen_style: 'MusicGen',
   };
 
@@ -148,51 +272,144 @@
     lane_4_musicgen_style: '04_musicgen_style',
   };
 
+  function getEnabledLaneIdsOrdered() {
+    const defs =
+      state.manifest && Array.isArray(state.manifest.lanes)
+        ? state.manifest.lanes.map((l) => l.lane_id)
+        : ['lane_1_acestep_lora', 'lane_2_stable_audio_lora', 'lane_3_zero_shot_dual', 'lane_4_musicgen_style'];
+    return defs.filter((lid) => state.enabledLanes.has(lid));
+  }
+
+  function estimateClientLaneSec(laneId, durSec) {
+    const dur = Math.max(10, Number(durSec || 45));
+    if (laneId === 'lane_1_acestep_lora') return Math.round(6 + Math.min(dur, 600) * 0.16);
+    if (laneId === 'lane_2_stable_audio_lora') return 12;
+    if (laneId === 'lane_3_zero_shot_dual') return Math.round(4 + Math.min(dur, 30) * 0.34);
+    if (laneId === 'lane_4_musicgen_style') return Math.round(3.5 + Math.min(dur, 30) * 0.28);
+    return 10;
+  }
+
   function getGenerateElapsedSec() {
     return state.generateStartedAt
       ? Math.max(0, Math.floor((Date.now() - state.generateStartedAt) / 1000))
       : 0;
   }
 
-  function formatPendingLaneTimeLabel(laneId) {
-    const sec = getGenerateElapsedSec();
+  function getActiveLaneRemainingSec(laneId) {
+    const durEl = document.getElementById('durationSelect');
+    const durSec = durEl ? Number(durEl.value || 30) : 30;
     const stage = String(state.generateJobStage || '');
-    if (!state.generateActiveLaneId || /waking/i.test(stage)) {
-      return '—';
-    }
-    if (state.generateActiveLaneId === laneId) {
-      if (/download/i.test(stage)) {
-        return 'Downloading · ' + sec + 's…';
-      }
-      return 'Rendering · ' + sec + 's…';
-    }
-    return '—';
+    const dlBonus = /download/i.test(stage) ? 18 : 0;
+    const est = estimateClientLaneSec(laneId, durSec) + dlBonus;
+    const started = state.generateLaneStartedAt || state.generateStartedAt || Date.now();
+    const elapsed = Math.max(0, (Date.now() - started) / 1000);
+    return Math.max(0, est - elapsed);
   }
 
-  function formatGeneratingElapsedLabel(prefixColdStart) {
-    const sec = getGenerateElapsedSec();
+  function getGenerateRemainingSec() {
+    if (!state.generating) return 0;
+    if (
+      typeof state.generateServerRemainingSec === 'number' &&
+      state.generateServerSyncAt > 0 &&
+      state.generateServerRemainingSec > 0
+    ) {
+      const sinceSync = Math.max(0, (Date.now() - state.generateServerSyncAt) / 1000);
+      return Math.max(0, state.generateServerRemainingSec - sinceSync);
+    }
+    const durEl = document.getElementById('durationSelect');
+    const durSec = durEl ? Number(durEl.value || 30) : 30;
+    const enabled = getEnabledLaneIdsOrdered();
+    const stage = String(state.generateJobStage || '');
+    const jobElapsed = getGenerateElapsedSec();
+    const wakeRem = /waking/i.test(stage) && state.generateLanesCompleted === 0 ? Math.max(0, 8 - jobElapsed) : 0;
+
+    let rem = wakeRem;
+    enabled.forEach((lid) => {
+      if (state.laneResults[lid]) return;
+      if (state.generateActiveLaneId === lid) {
+        rem += getActiveLaneRemainingSec(lid);
+      } else {
+        rem += estimateClientLaneSec(lid, durSec);
+      }
+    });
+    return Math.max(0, rem);
+  }
+
+  function getEvalRemainingSec() {
+    if (!state.evalRunning) return 0;
+    if (state.evalPollSyncAt > 0 && state.evalServerRemainingSec > 0) {
+      const sinceSync = Math.max(0, (Date.now() - state.evalPollSyncAt) / 1000);
+      return Math.max(0, state.evalServerRemainingSec - sinceSync);
+    }
+    const remRows = Math.max(0, (state.evalTotalRows || 21) - (state.evalCompletedRows || 0));
+    return Math.max(0, remRows * (state.evalAvgClipSec || 7.5));
+  }
+
+  function getEvalRowRemainingSec() {
+    const started = state.evalActiveRowStartedAt || Date.now();
+    const elapsed = Math.max(0, (Date.now() - started) / 1000);
+    return Math.max(0, (state.evalAvgClipSec || 7.5) - elapsed);
+  }
+
+  function getPretrainRemainingSec() {
+    const st = state.pretrainStatus;
+    if (!st || (st.state !== 'queued' && st.state !== 'running')) return 0;
+    const baseRem = typeof st.estimated_remaining_sec === 'number' ? st.estimated_remaining_sec : 115;
+    const sinceSync = state.pretrainSyncAt > 0 ? Math.max(0, (Date.now() - state.pretrainSyncAt) / 1000) : 0;
+    return Math.max(0, baseRem - sinceSync);
+  }
+
+  function formatPendingLaneTimeLabel(laneId) {
+    if (!state.enabledLanes.has(laneId)) {
+      return 'Skipped';
+    }
+    const stage = String(state.generateJobStage || '');
+    if (!state.generateActiveLaneId || /waking/i.test(stage)) {
+      return 'Queued';
+    }
+    if (state.generateActiveLaneId === laneId) {
+      return formatCountdownSec(getActiveLaneRemainingSec(laneId));
+    }
+    return 'Queued';
+  }
+
+  function formatGeneratingCountdownLabel() {
+    const remStr = formatCountdownSec(getGenerateRemainingSec());
     const done = state.generateLanesCompleted || 0;
+    const total = Math.max(1, state.generateLanesTotal || getEnabledLaneIdsOrdered().length || 3);
     let stage = String(state.generateJobStage || '').trim();
     if (stage) {
-      if (/waking/i.test(stage) && sec > 10) {
-        stage = 'Rendering on L4 GPU';
-      }
       if (state.blindShuffle) {
         stage = stage
-          .replace(/ACE-Step(?: 1\.5)?|Stable Audio(?: Open)?|AudioLDM2|HeartMuLa|MusicGen(?:-Style)?/gi, 'model')
+          .replace(/ACE-Step(?: 1\.5)?|Stable Audio(?: Open)?|AudioLDM2|HeartMuLa|MusicGen(?:\s*Melody|\s*\(Zero-shot\)|-Style)*/gi, 'model')
           .replace(/\s{2,}/g, ' ');
       }
-      const cleanStage = stage.replace(/[.…]+$/, '');
-      const prefix = done > 0 ? done + '/4 · ' : '';
-      return prefix + cleanStage + ' · ' + sec + 's…';
+      const cleanStage = stage.replace(/[.…]+$/, '').replace(/\s*·\s*/g, ' ');
+      return cleanStage + ' · ' + remStr;
     }
-    if (sec > 8 && prefixColdStart) {
-      return 'Rendering on L4 · ' + sec + 's…';
+    if (done > 0) {
+      return done + '/' + total + ' ready · ' + remStr;
     }
-    if (sec >= 3 && prefixColdStart) {
-      return 'Waking GPU · ' + sec + 's…';
+    return 'Generating · ' + remStr;
+  }
+
+  function syncPretrainCountdownTicker() {
+    const st = state.pretrainStatus;
+    const running = Boolean(st && (st.state === 'queued' || st.state === 'running'));
+    if (running && !state.pretrainCountdownTimerId) {
+      state.pretrainCountdownTimerId = setInterval(() => {
+        const cur = state.pretrainStatus;
+        if (!cur || (cur.state !== 'queued' && cur.state !== 'running')) {
+          clearInterval(state.pretrainCountdownTimerId);
+          state.pretrainCountdownTimerId = 0;
+          return;
+        }
+        updateModalStatus();
+      }, 1000);
+    } else if (!running && state.pretrainCountdownTimerId) {
+      clearInterval(state.pretrainCountdownTimerId);
+      state.pretrainCountdownTimerId = 0;
     }
-    return 'Generating · ' + sec + 's…';
   }
 
   function updatePretrainPanel() {
@@ -208,25 +425,25 @@
 
     const st = state.pretrainStatus;
     const doneCount = st && Array.isArray(st.profiles_completed) ? st.profiles_completed.length : 0;
-    const totalCount = st && st.profiles_total ? st.profiles_total : 5;
+    const totalCount = st && st.profiles_total ? st.profiles_total : getTotalStyleProfilesCount();
     countEl.textContent = doneCount + ' / ' + totalCount + ' ready';
 
     const running = Boolean(st && (st.state === 'queued' || st.state === 'running'));
     if (st && st.detail) {
       detailEl.textContent = st.detail;
     } else {
-      detailEl.textContent = 'Train once across all 52 Music Map tracks onto your Modal Volume.';
+      detailEl.textContent = doneCount + ' / ' + totalCount + ' style profiles ready.';
     }
 
     btnEl.disabled = running || state.pretrainSubmitting;
     if (state.pretrainSubmitting) {
-      btnEl.textContent = 'Starting pre-train…';
+      btnEl.textContent = 'Starting…';
     } else if (running) {
-      btnEl.textContent = 'Pre-training on L4 GPU…';
+      btnEl.textContent = 'Pre-training · ' + formatCountdownSec(getPretrainRemainingSec());
     } else if (doneCount >= totalCount) {
       btnEl.textContent = 'Re-run pre-train';
     } else if (doneCount > 0) {
-      btnEl.textContent = 'Resume pre-training';
+      btnEl.textContent = 'Train missing (' + (totalCount - doneCount) + ')';
     } else {
       btnEl.textContent = 'Pre-train profiles';
     }
@@ -243,34 +460,39 @@
     const st = state.pretrainStatus;
     const pretraining = Boolean(st && (st.state === 'queued' || st.state === 'running'));
     const doneCount = st && Array.isArray(st.profiles_completed) ? st.profiles_completed.length : 0;
-    const totalCount = st && st.profiles_total ? st.profiles_total : 5;
+    const totalCount = st && st.profiles_total ? st.profiles_total : getTotalStyleProfilesCount();
 
     const popEl = document.getElementById('modalPopover');
     const popoverOpen = Boolean(popEl && !popEl.hidden);
     const showError =
       !state.generating &&
+      !state.evalRunning &&
       Boolean(state.modalErrorText) &&
       (!pretraining || state.modalAuthError || popoverOpen);
 
-    badge.classList.toggle('is-queued', state.generating || (pretraining && !showError));
+    badge.classList.toggle('is-queued', state.generating || state.evalRunning || (pretraining && !showError));
     badge.classList.toggle('is-error', showError);
-    badge.classList.toggle('is-active', !state.generating && !pretraining && !showError && ready);
+    badge.classList.toggle('is-active', !state.generating && !state.evalRunning && !pretraining && !showError && ready);
 
     if (state.generating) {
-      const sec = getGenerateElapsedSec();
+      const remStr = formatCountdownSec(getGenerateRemainingSec());
+      const totalLanes = Math.max(1, state.generateLanesTotal || getEnabledLaneIdsOrdered().length || 3);
       if (state.generateLanesCompleted > 0) {
-        text.textContent = 'Modal · ' + state.generateLanesCompleted + '/4 ready · ' + sec + 's';
-      } else if (sec > 8) {
-        text.textContent = 'Modal · Rendering on L4 · ' + sec + 's';
+        text.textContent = 'Modal · ' + state.generateLanesCompleted + '/' + totalLanes + ' (' + remStr + ')';
       } else {
-        text.textContent = sec >= 3 ? 'Modal · Waking GPU ' + sec + 's' : 'Modal · Generating ' + sec + 's';
+        text.textContent = 'Modal · ' + remStr;
       }
+    } else if (state.evalRunning) {
+      const evalRemStr = formatCountdownSec(getEvalRemainingSec());
+      text.textContent =
+        'Modal · Eval ' + (state.evalCompletedRows || 0) + '/' + (state.evalTotalRows || 21) + ' (' + evalRemStr + ')';
     } else if (showError) {
       text.textContent = state.modalAuthError ? 'Modal · Check key' : 'Modal · Error';
     } else if (pretraining) {
-      text.textContent = 'Modal · Pre-training ' + doneCount + '/' + totalCount;
+      const ptRemStr = formatCountdownSec(getPretrainRemainingSec());
+      text.textContent = 'Modal · Pre-train ' + doneCount + '/' + totalCount + ' (' + ptRemStr + ')';
     } else if (ready) {
-      text.textContent = doneCount >= totalCount ? 'Modal · 5/5 trained' : 'Modal · Ready';
+      text.textContent = doneCount >= totalCount ? 'Modal · ' + doneCount + '/' + totalCount + ' trained' : 'Modal · Ready';
     } else {
       text.textContent = 'Modal · Setup';
     }
@@ -279,13 +501,19 @@
       clearBtn.hidden = !ready;
     }
     if (genBtn) {
-      genBtn.disabled = state.generating;
-      genBtn.textContent = state.generating ? formatGeneratingElapsedLabel(true) : 'Generate';
+      const enabledCount = getEnabledLaneIdsOrdered().length;
+      genBtn.disabled = state.generating || enabledCount === 0;
+      genBtn.textContent = state.generating
+        ? formatGeneratingCountdownLabel()
+        : enabledCount === 0
+          ? 'Tick a model'
+          : 'Generate';
     }
+    syncPretrainCountdownTicker();
     updatePretrainPanel();
   }
 
-  function openModalPopover(errorMessage, triggerGenerateOnSave) {
+  function openModalPopover(errorMessage, triggerGenerateOnSave, triggerEvalOnSave) {
     const pop = document.getElementById('modalPopover');
     const btn = document.getElementById('modalStatusBtn');
     const epInput = document.getElementById('modalEndpointInput');
@@ -294,6 +522,7 @@
     if (!pop || !btn) return;
 
     state.pendingGenerateAfterSave = Boolean(triggerGenerateOnSave);
+    state.pendingEvalAfterSave = Boolean(triggerEvalOnSave);
     epInput.value = state.modalEndpoint;
     pkInput.value = state.modalPasskey;
     if (errorMessage) {
@@ -319,6 +548,7 @@
     pop.hidden = true;
     btn.setAttribute('aria-expanded', 'false');
     state.pendingGenerateAfterSave = false;
+    state.pendingEvalAfterSave = false;
   }
 
   const IDB_NAME = 'studio_custom_audio';
@@ -336,6 +566,10 @@
     '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>';
   const DOWNLOAD_ICON_SVG =
     '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>';
+  const STAR_OUTLINE_SVG =
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
+  const STAR_FILLED_SVG =
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
 
   const CRC32_TABLE = (function () {
     const tbl = new Uint32Array(256);
@@ -864,6 +1098,7 @@
     const refEl = document.getElementById('refAudioPlayer');
     const styleEl = document.getElementById('styleAudioPlayer');
     const laneEl = document.getElementById('laneAudioPlayer');
+    const evalEl = document.getElementById('evalAudioPlayer');
 
     if (exceptKind !== 'ref' && refEl && !refEl.paused) {
       refEl.pause();
@@ -874,6 +1109,10 @@
     if (exceptKind !== 'lane' && laneEl && !laneEl.paused) {
       laneEl.pause();
       state.playingLaneId = null;
+    }
+    if (exceptKind !== 'eval' && evalEl && !evalEl.paused) {
+      evalEl.pause();
+      state.playingEvalRowId = null;
     }
     syncAllPlayheads();
   }
@@ -1841,9 +2080,10 @@
         const sliceTitle = resolveSliceDisplayName(run.slice_id);
         const timeStr = formatShortRunTime(run.created_at || run.updated_at);
         const isLive = run.status === 'queued' || run.status === 'running';
+        const totalForRun = Number(run.lanes_total || 4);
         const statusBit = isLive
-          ? 'Live ' + (run.lanes_completed || 0) + '/4'
-          : (run.lanes_completed || 0) + '/4';
+          ? 'Live ' + (run.lanes_completed || 0) + '/' + totalForRun
+          : (run.lanes_completed || 0) + '/' + totalForRun;
         const metaStr = (timeStr ? timeStr + ' · ' : '') + statusBit;
         const promptPreview = run.prompt || (run.bpm ? run.bpm + ' BPM' : 'Instrumental audition');
         return (
@@ -1901,10 +2141,12 @@
       .map((laneIdx, displayPos) => {
         const lane = state.manifest.lanes[laneIdx];
         const blind = state.blindShuffle;
+        const isEnabled = state.enabledLanes.has(lane.lane_id);
         const title = blind ? letters[displayPos] : lane.title;
-        const role = blind ? '' : isBase ? lane.base_role : lane.role;
         const rendered = state.laneResults[lane.lane_id];
         const hasAudio = Boolean(rendered && rendered.audio_url);
+        const warningNotice = !blind && rendered && !hasAudio && rendered.notice ? rendered.notice : '';
+        const role = blind ? '' : warningNotice || (isBase ? lane.base_role : lane.role);
         const isPlaying = Boolean(
           hasAudio && state.playingLaneId === lane.lane_id && laneAudioEl && !laneAudioEl.paused
         );
@@ -1915,11 +2157,16 @@
           ? actualSec > 0
             ? fmtSec(actualSec)
             : '…'
-          : state.generating
-            ? formatPendingLaneTimeLabel(lane.lane_id)
-            : '—';
+          : rendered && rendered.needs_hf_token
+            ? 'Needs HF_TOKEN'
+            : state.generating
+              ? formatPendingLaneTimeLabel(lane.lane_id)
+              : isEnabled
+                ? '—'
+                : 'Skipped';
         const isThisLaneActive = Boolean(
           state.generating &&
+            isEnabled &&
             !hasAudio &&
             state.generateActiveLaneId === lane.lane_id &&
             !/waking/i.test(String(state.generateJobStage || ''))
@@ -1927,12 +2174,36 @@
         const iconSvg = isPlaying ? PAUSE_ICON_SVG : PLAY_ICON_SVG;
 
         return (
-          '<article class="lane-card">' +
+          '<article class="lane-card' +
+          (!isEnabled && !hasAudio ? ' is-disabled-lane' : '') +
+          '">' +
           '<div class="lane-head">' +
+          '<div class="lane-head-top">' +
           '<h3 class="lane-title">' +
           escapeHtml(title) +
           '</h3>' +
-          (role ? '<p class="lane-role">' + escapeHtml(role) + '</p>' : '') +
+          (blind
+            ? ''
+            : '<label class="lane-enable-toggle" title="Include ' +
+              escapeHtml(lane.title) +
+              ' in Generate">' +
+              '<input type="checkbox" data-lane-enable="' +
+              escapeHtml(lane.lane_id) +
+              '" aria-label="Enable ' +
+              escapeHtml(lane.title) +
+              '"' +
+              (isEnabled ? ' checked' : '') +
+              (state.generating ? ' disabled' : '') +
+              '>' +
+              '</label>') +
+          '</div>' +
+          (role
+            ? '<p class="lane-role' +
+              (warningNotice ? ' is-warning-note' : '') +
+              '">' +
+              escapeHtml(role) +
+              '</p>'
+            : '') +
           '</div>' +
           '<div class="lane-player' +
           (hasAudio ? ' is-ready' : '') +
@@ -1995,6 +2266,21 @@
         );
       })
       .join('');
+
+    grid.querySelectorAll('[data-lane-enable]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const lid = cb.getAttribute('data-lane-enable');
+        if (!lid) return;
+        if (cb.checked) {
+          state.enabledLanes.add(lid);
+        } else {
+          state.enabledLanes.delete(lid);
+        }
+        persistEnabledLanes();
+        updateModalStatus();
+        renderStage();
+      });
+    });
 
     grid.querySelectorAll('[data-lane-play]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -2239,14 +2525,71 @@
         }
       }
     });
+
+    // 4. Eval Suite Spreadsheet Row Playhead & Icons
+    const evalEl = document.getElementById('evalAudioPlayer');
+    document.querySelectorAll('[data-eval-play]').forEach((btn) => {
+      const rowId = btn.getAttribute('data-eval-play');
+      const rowLabel = btn.getAttribute('data-eval-label') || 'eval clip';
+      const isPlaying = Boolean(evalEl && !evalEl.paused && state.playingEvalRowId === rowId);
+      btn.innerHTML = isPlaying ? PAUSE_ICON_SVG : PLAY_ICON_SVG;
+      btn.setAttribute('aria-label', (isPlaying ? 'Pause ' : 'Play ') + rowLabel);
+      btn.setAttribute('title', isPlaying ? 'Pause' : 'Play');
+
+      const trEl = btn.closest('.eval-row');
+      if (trEl) {
+        trEl.classList.toggle('is-playing-row', isPlaying);
+      }
+
+      const cursor = document.querySelector('[data-eval-cursor="' + rowId + '"]');
+      const scrubWrap = document.querySelector('[data-eval-scrub="' + rowId + '"]');
+      const timeSpan = document.querySelector('[data-eval-time="' + rowId + '"]');
+      const isActiveRow = Boolean(evalEl && state.activeEvalRowId === rowId && evalEl.src);
+
+      if (isActiveRow) {
+        const fallbackSec = Number(timeSpan ? timeSpan.getAttribute('data-default-sec') : 30) || 30;
+        const totalDur = Number.isFinite(evalEl.duration) && evalEl.duration > 0 ? evalEl.duration : fallbackSec;
+        const curSec = evalEl.currentTime || 0;
+        const eRatio = totalDur > 0 ? clamp(curSec / totalDur, 0, 1) : 0;
+        const showHead = !evalEl.paused || curSec > 0;
+
+        if (cursor) {
+          cursor.hidden = !showHead;
+          cursor.style.left = (eRatio * 100).toFixed(2) + '%';
+        }
+        if (scrubWrap) {
+          scrubWrap.setAttribute('aria-valuenow', String(Math.round(eRatio * 100)));
+          const eBars = scrubWrap.querySelectorAll('.lane-wf-bar');
+          const playedIdx = showHead ? Math.floor(eRatio * eBars.length) : -1;
+          eBars.forEach((b, idx) => {
+            b.classList.toggle('is-played', idx <= playedIdx);
+          });
+        }
+        if (timeSpan && showHead) {
+          timeSpan.textContent = fmtSec(curSec) + ' / ' + fmtSec(totalDur);
+        }
+      } else {
+        if (cursor) cursor.hidden = true;
+        if (scrubWrap) {
+          scrubWrap.querySelectorAll('.lane-wf-bar.is-played').forEach((b) => b.classList.remove('is-played'));
+        }
+        if (timeSpan && timeSpan.getAttribute('data-ready-label')) {
+          timeSpan.textContent = timeSpan.getAttribute('data-ready-label');
+        }
+      }
+    });
   }
 
   function isAnyAudioPlaying() {
     const refEl = document.getElementById('refAudioPlayer');
     const styleEl = document.getElementById('styleAudioPlayer');
     const laneEl = document.getElementById('laneAudioPlayer');
+    const evalEl = document.getElementById('evalAudioPlayer');
     return Boolean(
-      (refEl && !refEl.paused) || (styleEl && !styleEl.paused) || (laneEl && !laneEl.paused)
+      (refEl && !refEl.paused) ||
+        (styleEl && !styleEl.paused) ||
+        (laneEl && !laneEl.paused) ||
+        (evalEl && !evalEl.paused)
     );
   }
 
@@ -2325,8 +2668,8 @@
         state.pretrainStatus = {
           state: 'idle',
           profiles_completed: [],
-          profiles_total: 5,
-          detail: 'Redeploy Modal worker (git pull && .venv/bin/modal deploy backends/modal_worker.py) to enable 1-click pre-training.',
+          profiles_total: getTotalStyleProfilesCount(),
+          detail: 'Redeploy Modal worker to enable pre-training.',
         };
         updateModalStatus();
         return;
@@ -2338,6 +2681,7 @@
       const data = await res.json();
       if (data && data.pretrain) {
         state.pretrainStatus = data.pretrain;
+        state.pretrainSyncAt = Date.now();
         keepPolling = data.pretrain.state === 'queued' || data.pretrain.state === 'running';
         const pop = document.getElementById('modalPopover');
         if (state.modalErrorText && !state.modalAuthError && (!pop || pop.hidden)) {
@@ -2367,7 +2711,7 @@
 
     const st = state.pretrainStatus;
     const doneCount = st && Array.isArray(st.profiles_completed) ? st.profiles_completed.length : 0;
-    const totalCount = st && st.profiles_total ? st.profiles_total : 5;
+    const totalCount = st && st.profiles_total ? st.profiles_total : getTotalStyleProfilesCount();
     const force = doneCount >= totalCount;
 
     try {
@@ -2396,6 +2740,7 @@
       }
       if (data.pretrain) {
         state.pretrainStatus = data.pretrain;
+        state.pretrainSyncAt = Date.now();
       }
       updateModalStatus();
       clearPretrainPoll();
@@ -2435,22 +2780,30 @@
       const laneId = el.getAttribute('data-lane-time');
       const rendered = laneId ? state.laneResults[laneId] : null;
       if (rendered && rendered.audio_url) return;
+      if (rendered && rendered.needs_hf_token) {
+        el.textContent = 'Needs HF_TOKEN';
+        return;
+      }
+      const isEnabled = laneId ? state.enabledLanes.has(laneId) : true;
       const playerWrap = el.closest('.lane-player');
       const isThisActive = Boolean(
         state.generating &&
+          isEnabled &&
           state.generateActiveLaneId === laneId &&
           !/waking/i.test(String(state.generateJobStage || ''))
       );
       if (playerWrap) {
         playerWrap.classList.toggle('is-active-lane', isThisActive);
       }
-      el.textContent = state.generating ? formatPendingLaneTimeLabel(laneId) : '—';
+      el.textContent = state.generating ? formatPendingLaneTimeLabel(laneId) : isEnabled ? '—' : 'Skipped';
     });
   }
 
   function startGeneratingTimer(customStartEpochMs) {
     stopGeneratingTimer();
-    state.generateStartedAt = customStartEpochMs || Date.now();
+    const now = Date.now();
+    state.generateStartedAt = customStartEpochMs || now;
+    state.generateLaneStartedAt = now;
     state.generateTimerId = setInterval(() => {
       if (!state.generating) {
         stopGeneratingTimer();
@@ -2477,37 +2830,48 @@
       const merged = profilesReadyArr.length >= prevCompleted.length ? profilesReadyArr : prevCompleted;
       state.pretrainStatus = Object.assign({}, state.pretrainStatus || {}, {
         profiles_completed: merged,
-        profiles_total: 5,
+        profiles_total: getTotalStyleProfilesCount(),
       });
     }
 
     let addedAnyNewLane = false;
     if (Array.isArray(lanesArr)) {
       lanesArr.forEach((item) => {
-        if (!item || !item.lane_id || !item.audio_url) return;
+        if (!item || !item.lane_id) return;
+        const hasAudio = Boolean(item.audio_url);
+        const hasNotice = Boolean(!hasAudio && (item.needs_hf_token || item.notice));
+        if (!hasAudio && !hasNotice) return;
+
         const existing = state.laneResults[item.lane_id];
-        if (existing && existing.audio_url === item.audio_url) return;
+        if (hasAudio && existing && existing.audio_url === item.audio_url) return;
+        if (hasNotice && existing && existing.needs_hf_token && existing.notice === item.notice) return;
 
         const copy = Object.assign({}, item);
-        const wavSec = parseWavDataUriDurationSec(copy.audio_url);
-        copy.actual_duration_sec =
-          wavSec > 0
-            ? wavSec
-            : typeof copy.duration_sec === 'number' && copy.duration_sec > 0
-              ? copy.duration_sec
-              : 0;
-        state.laneResults[copy.lane_id] = copy;
-        addedAnyNewLane = true;
+        if (hasAudio) {
+          const wavSec = parseWavDataUriDurationSec(copy.audio_url);
+          copy.actual_duration_sec =
+            wavSec > 0
+              ? wavSec
+              : typeof copy.duration_sec === 'number' && copy.duration_sec > 0
+                ? copy.duration_sec
+                : 0;
+          state.laneResults[copy.lane_id] = copy;
+          addedAnyNewLane = true;
 
-        decodeGeneratedAudioPeaksAndDuration(copy).then(() => {
-          if (state.laneResults[copy.lane_id] === copy) {
-            renderStage();
-          }
-        });
+          decodeGeneratedAudioPeaksAndDuration(copy).then(() => {
+            if (state.laneResults[copy.lane_id] === copy) {
+              renderStage();
+            }
+          });
+        } else {
+          copy.actual_duration_sec = 0;
+          state.laneResults[copy.lane_id] = copy;
+          addedAnyNewLane = true;
+        }
       });
     }
 
-    state.generateLanesCompleted = getReadyLanesCount();
+    state.generateLanesCompleted = Object.keys(state.laneResults).length;
     if (addedAnyNewLane) {
       renderStage();
       if (allowAutoPlay && !state.generateAutoPlayed && laneAudioEl) {
@@ -2558,6 +2922,21 @@
       });
     } finally {
       if (tId) clearTimeout(tId);
+    }
+  }
+
+  function applyServerJobTiming(job) {
+    const nextActive = job.active_lane_id || null;
+    if (nextActive !== state.generateActiveLaneId) {
+      state.generateActiveLaneId = nextActive;
+      state.generateLaneStartedAt = Date.now();
+    }
+    if (typeof job.lanes_total === 'number' && job.lanes_total > 0) {
+      state.generateLanesTotal = job.lanes_total;
+    }
+    if (typeof job.estimated_remaining_sec === 'number') {
+      state.generateServerRemainingSec = job.estimated_remaining_sec;
+      state.generateServerSyncAt = Date.now();
     }
   }
 
@@ -2615,7 +2994,7 @@
 
       consecutiveFailures = 0;
       state.generateJobStage = job.stage || state.generateJobStage;
-      state.generateActiveLaneId = job.active_lane_id || null;
+      applyServerJobTiming(job);
       if (job.created_at) state.currentRunCreatedAt = job.created_at;
       if (job.slice_id) state.currentRunSliceId = job.slice_id;
 
@@ -2720,7 +3099,7 @@
         state.generating = true;
         state.generateAutoPlayed = false;
         state.generateJobStage = job.stage || 'Rendering on L4 GPU…';
-        state.generateActiveLaneId = job.active_lane_id || null;
+        applyServerJobTiming(job);
         state.stageNoteText = '';
         startGeneratingTimer(startEpoch);
         updateModalStatus();
@@ -2732,6 +3111,7 @@
             stopGeneratingTimer();
             state.generating = false;
             state.generateActiveLaneId = null;
+            state.generateServerRemainingSec = null;
             updateModalStatus();
             renderStage();
             refreshRecentRuns({ autoRestoreIfEmpty: false });
@@ -2743,7 +3123,7 @@
       const shortTime = formatShortRunTime(job.created_at || job.updated_at);
       const sliceLabel = resolveSliceDisplayName(job.slice_id);
       state.stageNoteText =
-        (options.autoRestored ? 'Restored latest run · ' : 'Loaded · ') +
+        (options.autoRestored ? 'Restored · ' : 'Loaded · ') +
         sliceLabel +
         (shortTime ? ' (' + shortTime + ')' : '');
       renderRecentRunsMenu();
@@ -2753,10 +3133,11 @@
 
   async function runModalGeneration() {
     if (!isModalReady()) {
-      openModalPopover('', true);
+      openModalPopover('', true, false);
       return;
     }
-    if (state.generating) return;
+    const enabledLanes = getEnabledLaneIdsOrdered();
+    if (state.generating || enabledLanes.length === 0) return;
 
     const runToken = ++state.generateRunToken;
     const laneAudioEl = document.getElementById('laneAudioPlayer');
@@ -2770,8 +3151,11 @@
     state.laneResults = {};
     state.generateJobId = null;
     state.generateJobStage = 'Waking L4 GPU…';
-    state.generateActiveLaneId = null;
+    state.generateActiveLaneId = enabledLanes[0];
     state.generateLanesCompleted = 0;
+    state.generateLanesTotal = enabledLanes.length;
+    state.generateServerRemainingSec = null;
+    state.generateServerSyncAt = 0;
     state.generateAutoPlayed = false;
     state.currentRunCreatedAt = new Date().toISOString();
     state.currentRunSliceId = state.activeSliceId;
@@ -2813,7 +3197,8 @@
       input_mode: state.inputMode,
       prompt: document.getElementById('promptInput').value.trim(),
       bpm: Number(document.getElementById('bpmInput').value || 128),
-      duration_sec: Number(document.getElementById('durationSelect').value || 45),
+      duration_sec: Number(document.getElementById('durationSelect').value || 30),
+      enabled_lanes: enabledLanes,
       reference_track: refPayload,
     };
 
@@ -2889,7 +3274,7 @@
 
       if (data && data.job_id && (data.status === 'queued' || data.status === 'running')) {
         state.generateJobStage = data.stage || 'Waking L4 GPU…';
-        state.generateActiveLaneId = data.active_lane_id || null;
+        applyServerJobTiming(data);
         if (Array.isArray(data.lanes) && data.lanes.length > 0) {
           ingestProgressLanes(data.lanes, data.profiles_ready, laneAudioEl, true);
         }
@@ -2910,7 +3295,7 @@
       state.modalAuthError = false;
       if (timedOut || elapsedSec >= 90) {
         openModalPopover(
-          'GPU still warming / downloading models on first run — retry in 60s (or git pull & modal deploy for background polling).',
+          'GPU still warming / downloading models on first run — retry in 60s.',
           false
         );
       } else {
@@ -2922,10 +3307,1047 @@
         stopGeneratingTimer();
         state.generating = false;
         state.generateActiveLaneId = null;
+        state.generateServerRemainingSec = null;
         updateModalStatus();
         renderStage();
         refreshRecentRuns({ autoRestoreIfEmpty: false });
       }
+    }
+  }
+
+  /* =========================================================================
+   * ACE-Step 30s 3-Sweep Batch Eval Suite & Spreadsheet View
+   * ========================================================================= */
+  const EVAL_STYLE_ORDER_CLIENT = [
+    'flowing_wave_27',
+    'lucid_crystal_temple',
+    'spirit_guides',
+    'le_garage_hermetique',
+    'psychedailies',
+    'latest_core_mix',
+    'none_base',
+  ];
+
+  const EVAL_SWEEPS_CLIENT = [
+    { id: 'flowing_wave_prompt', label: 'Flowing Wave', short_slug: 'fw_prompt' },
+    { id: 'flowing_wave_ref', label: 'Flowing Wave + Ref', short_slug: 'fw_ref' },
+    { id: 'matched_style_prompt', label: 'Matched prompt', short_slug: 'matched' },
+  ];
+
+  function formatSweepCellLabel(row) {
+    if (row.sweep_id === 'flowing_wave_prompt') return 'Flowing Wave';
+    if (row.sweep_id === 'flowing_wave_ref') return 'Flowing Wave + Ref';
+    if (row.sweep_id === 'matched_style_prompt') return 'Matched prompt';
+    return String(row.sweep_label || '').replace(/\s*·\s*/g, ' ');
+  }
+
+  function buildClientEvalPlan(manifest) {
+    if (!manifest) return [];
+    const slicesById = {};
+    (manifest.lora_slices || []).forEach((s) => {
+      slicesById[s.id] = s;
+    });
+    const presets = manifest.prompt_presets || [];
+    const fwPreset =
+      presets.find((p) => p.id === 'flowing_wave_arc' || p.slice_id === 'flowing_wave_27') || {
+        prompt:
+          'Warm ecstatic dance pulse, rolling sub-bass groove, organic hand percussion, evolving analog pad lift and lush hall tail',
+        bpm: 118,
+      };
+    const matchedBySlice = {};
+    presets.forEach((p) => {
+      if (p.slice_id && !matchedBySlice[p.slice_id]) {
+        matchedBySlice[p.slice_id] = p;
+      }
+    });
+
+    const rows = [];
+    let idx = 0;
+    EVAL_SWEEPS_CLIENT.forEach((sw) => {
+      EVAL_STYLE_ORDER_CLIENT.forEach((sid) => {
+        if (sid !== 'none_base' && !slicesById[sid]) return;
+        idx += 1;
+        const styleLabel = sid === 'none_base' ? 'Base models' : slicesById[sid].name;
+        const useRef = sw.id === 'flowing_wave_ref';
+        const pr = sw.id === 'matched_style_prompt' && matchedBySlice[sid] ? matchedBySlice[sid] : fwPreset;
+        rows.push({
+          row_index: idx,
+          row_id: 'r' + String(idx).padStart(2, '0') + '_' + sw.short_slug + '_' + sid,
+          sweep_id: sw.id,
+          sweep_label: sw.label,
+          sweep_short: sw.short_slug,
+          slice_id: sid,
+          style_label: styleLabel,
+          engine: 'ACE-Step 1.5',
+          input_mode: useRef ? 'ref_track' : 'prompt_only',
+          ref_track_id: useRef ? 'flowing_wave_27' : '',
+          ref_label: useRef ? 'Flowing Wave 27' : 'None',
+          prompt: pr.prompt,
+          bpm: pr.bpm || 118,
+          target_duration_sec: 30,
+          status: 'pending',
+          duration_sec: 0,
+          render_sec: 0,
+          pretrained_lora: false,
+          file_name: '',
+          peaks: [],
+        });
+      });
+    });
+    return rows;
+  }
+
+  function populateEvalStyleFilter() {
+    const sel = document.getElementById('evalStyleFilterSelect');
+    if (!sel || !state.manifest) return;
+    const prev = sel.value || 'all';
+    const slicesById = {};
+    (state.manifest.lora_slices || []).forEach((s) => {
+      slicesById[s.id] = s.name;
+    });
+    const opts = ['<option value="all">All styles</option>'];
+    EVAL_STYLE_ORDER_CLIENT.forEach((sid) => {
+      const label = sid === 'none_base' ? 'Base models' : slicesById[sid];
+      if (!label) return;
+      opts.push('<option value="' + escapeHtml(sid) + '">' + escapeHtml(label) + '</option>');
+    });
+    sel.innerHTML = opts.join('');
+    if (Array.from(sel.options).some((o) => o.value === prev)) {
+      sel.value = prev;
+    }
+  }
+
+  function evalCurationKey(rowOrId) {
+    const rid = typeof rowOrId === 'string' ? rowOrId : rowOrId.row_id;
+    return (state.evalId || 'plan') + ':' + rid;
+  }
+
+  function isEvalRowStarred(rowOrId) {
+    return Boolean(state.evalCuration.starred[evalCurationKey(rowOrId)]);
+  }
+
+  function isEvalRowDismissed(rowOrId) {
+    return Boolean(state.evalCuration.dismissed[evalCurationKey(rowOrId)]);
+  }
+
+  function toggleEvalRowStar(rowId) {
+    const key = evalCurationKey(rowId);
+    if (state.evalCuration.starred[key]) {
+      delete state.evalCuration.starred[key];
+    } else {
+      state.evalCuration.starred[key] = true;
+      delete state.evalCuration.dismissed[key];
+    }
+    persistEvalCuration();
+    renderEvalTable();
+  }
+
+  function toggleEvalRowDismiss(rowId) {
+    const key = evalCurationKey(rowId);
+    const wasPlayingThis = state.playingEvalRowId === rowId;
+    const visibleBefore = getFilteredEvalRows();
+    const prevIdx = visibleBefore.findIndex((r) => r.row_id === rowId);
+
+    if (state.evalCuration.dismissed[key]) {
+      delete state.evalCuration.dismissed[key];
+    } else {
+      state.evalCuration.dismissed[key] = true;
+      delete state.evalCuration.starred[key];
+    }
+    persistEvalCuration();
+
+    const visibleAfter = getFilteredEvalRows();
+    if (state.evalFilterView === 'active' && state.evalCuration.dismissed[key]) {
+      const nextCandidate =
+        visibleAfter[Math.min(Math.max(0, prevIdx), Math.max(0, visibleAfter.length - 1))] || null;
+      state.focusedEvalRowId = nextCandidate ? nextCandidate.row_id : null;
+      if (wasPlayingThis) {
+        const evalEl = document.getElementById('evalAudioPlayer');
+        if (evalEl && !evalEl.paused) evalEl.pause();
+        state.playingEvalRowId = null;
+        if (nextCandidate && nextCandidate.status === 'ready') {
+          renderEvalTable();
+          togglePlayEvalRow(nextCandidate.row_id);
+          return;
+        }
+      }
+    }
+    renderEvalTable();
+  }
+
+  function getFilteredEvalRows() {
+    return state.evalRows.filter((row) => {
+      if (state.evalFilterView === 'active' && isEvalRowDismissed(row)) return false;
+      if (state.evalFilterView === 'starred' && !isEvalRowStarred(row)) return false;
+      if (state.evalFilterSweep !== 'all' && row.sweep_id !== state.evalFilterSweep) return false;
+      if (state.evalFilterStyle !== 'all' && row.slice_id !== state.evalFilterStyle) return false;
+      if (state.evalFilterRef === 'none' && row.ref_track_id) return false;
+      if (
+        state.evalFilterRef !== 'all' &&
+        state.evalFilterRef !== 'none' &&
+        row.ref_track_id !== state.evalFilterRef
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  function buildEvalMiniWaveformMarkup(row) {
+    if (row.status !== 'ready' || !Array.isArray(row.peaks) || row.peaks.length === 0) {
+      return '<span class="lane-flat-line"></span>';
+    }
+    return row.peaks
+      .slice(0, 48)
+      .map((p) => {
+        const h = clamp(Math.round(Number(p) || 16), 12, 100);
+        return '<span class="lane-wf-bar" style="height:' + h + '%"></span>';
+      })
+      .join('');
+  }
+
+  function updateEvalToolbarAndCountdownInPlace() {
+    const noteEl = document.getElementById('evalStatusNote');
+    const runBtn = document.getElementById('runEvalSuiteBtn');
+    const dlBtn = document.getElementById('evalDownloadZipBtn');
+    const dlLabel = document.getElementById('evalDownloadZipLabel');
+    const recentAnchor = document.getElementById('evalRecentAnchor');
+    const recentLabel = document.getElementById('evalRecentLabel');
+
+    const total = state.evalRows.length || 21;
+    const readyCount = state.evalRows.filter((r) => r.status === 'ready').length;
+    const filtered = getFilteredEvalRows();
+    const filteredReadyCount = filtered.filter((r) => r.status === 'ready').length;
+    const starredCount = state.evalRows.filter((r) => isEvalRowStarred(r)).length;
+    const activeCount = state.evalRows.filter((r) => !isEvalRowDismissed(r)).length;
+
+    const btnActive = document.getElementById('evalFilterActiveBtn');
+    const btnStarred = document.getElementById('evalFilterStarredBtn');
+    const btnAll = document.getElementById('evalFilterAllBtn');
+    if (btnActive) {
+      btnActive.textContent = 'Active (' + activeCount + ')';
+      btnActive.classList.toggle('active', state.evalFilterView === 'active');
+    }
+    if (btnStarred) {
+      btnStarred.textContent = 'Starred (' + starredCount + ')';
+      btnStarred.classList.toggle('active', state.evalFilterView === 'starred');
+    }
+    if (btnAll) {
+      btnAll.textContent = 'All (' + total + ')';
+      btnAll.classList.toggle('active', state.evalFilterView === 'all');
+    }
+
+    if (noteEl) {
+      if (state.evalRunning) {
+        const remStr = formatCountdownSec(getEvalRemainingSec());
+        noteEl.textContent = readyCount + ' / ' + total + ' · ' + remStr;
+      } else if (readyCount > 0) {
+        noteEl.textContent = readyCount + ' / ' + total + ' ready';
+      } else {
+        noteEl.textContent = total + ' clips · 30s ACE-Step';
+      }
+    }
+
+    if (runBtn) {
+      runBtn.disabled = state.evalRunning;
+      if (state.evalRunning) {
+        const remStr = formatCountdownSec(getEvalRemainingSec());
+        runBtn.textContent = 'Running ' + readyCount + '/' + total + ' · ' + remStr;
+      } else {
+        runBtn.textContent = readyCount > 0 ? 'Re-run 30s eval' : 'Run 30s eval';
+      }
+    }
+
+    if (dlBtn && dlLabel) {
+      dlBtn.disabled = filteredReadyCount === 0 || !state.evalId;
+      if (state.evalFilterView === 'starred' && filteredReadyCount > 0) {
+        dlLabel.textContent = 'Download starred (' + filteredReadyCount + ')';
+      } else if (filteredReadyCount > 0 && filteredReadyCount < readyCount) {
+        dlLabel.textContent = 'Download filtered (' + filteredReadyCount + ')';
+      } else if (readyCount > 0) {
+        dlLabel.textContent = 'Download all (' + readyCount + ')';
+      } else {
+        dlLabel.textContent = 'Download (.zip)';
+      }
+    }
+
+    if (recentAnchor) {
+      const hasEvals = isModalReady() && Array.isArray(state.evalRecentRuns) && state.evalRecentRuns.length > 0;
+      recentAnchor.hidden = !hasEvals;
+      if (recentLabel && hasEvals) {
+        recentLabel.textContent = 'Recent evals (' + state.evalRecentRuns.length + ')';
+      }
+    }
+
+    if (state.evalRunning && state.evalActiveRenderRowId) {
+      const rowTimeEl = document.querySelector('[data-eval-time="' + state.evalActiveRenderRowId + '"]');
+      if (rowTimeEl && !rowTimeEl.getAttribute('data-ready-label')) {
+        rowTimeEl.textContent = formatCountdownSec(getEvalRowRemainingSec());
+      }
+    }
+  }
+
+  function renderEvalTable() {
+    const tbody = document.getElementById('evalTableBody');
+    if (!tbody) return;
+    if (state.evalRows.length === 0 && state.manifest) {
+      state.evalRows = buildClientEvalPlan(state.manifest);
+    }
+    const visibleRows = getFilteredEvalRows();
+    const evalEl = document.getElementById('evalAudioPlayer');
+
+    if (visibleRows.length === 0) {
+      tbody.innerHTML =
+        '<tr><td colspan="6" class="eval-empty-cell">No clips match the active filter.</td></tr>';
+      updateEvalToolbarAndCountdownInPlace();
+      return;
+    }
+
+    tbody.innerHTML = visibleRows
+      .map((row) => {
+        const isReady = row.status === 'ready' && Boolean(row.file_name);
+        const isRunningRow = Boolean(
+          state.evalRunning &&
+            (row.status === 'running' || state.evalActiveRenderRowId === row.row_id) &&
+            !isReady
+        );
+        const isPlaying = Boolean(
+          isReady && state.playingEvalRowId === row.row_id && evalEl && !evalEl.paused
+        );
+        const isFocused = state.focusedEvalRowId === row.row_id;
+        const starred = isEvalRowStarred(row);
+        const dismissed = isEvalRowDismissed(row);
+        const durSec = Number(row.duration_sec || row.target_duration_sec || 30);
+        const readyDurLabel = fmtSec(durSec);
+        const timeText = isReady
+          ? readyDurLabel
+          : isRunningRow
+            ? formatCountdownSec(getEvalRowRemainingSec())
+            : state.evalRunning
+              ? 'Queued'
+              : '0:30';
+        const rowHumanLabel = formatSweepCellLabel(row) + ' ' + row.style_label;
+        const hasRef = Boolean(row.ref_track_id);
+
+        return (
+          '<tr class="eval-row' +
+          (isPlaying ? ' is-playing-row' : '') +
+          (isRunningRow ? ' is-running-row' : '') +
+          (isFocused ? ' is-focused-row' : '') +
+          (dismissed ? ' is-dismissed-row' : '') +
+          '" data-eval-row="' +
+          escapeHtml(row.row_id) +
+          '">' +
+          '<td class="td-play">' +
+          '<div class="eval-play-cell">' +
+          '<button type="button" class="play-circle-btn eval-play-btn' +
+          (isReady ? ' is-ready' : '') +
+          '" data-eval-play="' +
+          escapeHtml(row.row_id) +
+          '" data-eval-label="' +
+          escapeHtml(rowHumanLabel) +
+          '"' +
+          (isReady ? '' : ' disabled') +
+          ' aria-label="' +
+          (isPlaying ? 'Pause ' : 'Play ') +
+          escapeHtml(rowHumanLabel) +
+          '" title="' +
+          (isPlaying ? 'Pause' : 'Play') +
+          '">' +
+          (isPlaying ? PAUSE_ICON_SVG : PLAY_ICON_SVG) +
+          '</button>' +
+          '<div class="eval-mini-waveform' +
+          (isReady ? ' is-ready is-scrubbable' : '') +
+          '" data-eval-scrub="' +
+          escapeHtml(row.row_id) +
+          '"' +
+          (isReady
+            ? ' role="slider" tabindex="0" aria-label="' +
+              escapeHtml(rowHumanLabel) +
+              ' playhead" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"'
+            : ' aria-hidden="true"') +
+          '>' +
+          buildEvalMiniWaveformMarkup(row) +
+          '<span class="playhead-cursor" data-eval-cursor="' +
+          escapeHtml(row.row_id) +
+          '" hidden aria-hidden="true"></span>' +
+          '</div>' +
+          '<span class="eval-row-time num-readout" data-eval-time="' +
+          escapeHtml(row.row_id) +
+          '" data-default-sec="' +
+          escapeHtml(String(durSec)) +
+          '"' +
+          (isReady ? ' data-ready-label="' + escapeHtml(readyDurLabel) + '"' : '') +
+          '>' +
+          escapeHtml(timeText) +
+          '</span>' +
+          '</div>' +
+          '</td>' +
+          '<td class="td-sweep eval-cell-sweep" title="' +
+          escapeHtml(formatSweepCellLabel(row)) +
+          '">' +
+          escapeHtml(formatSweepCellLabel(row)) +
+          '</td>' +
+          '<td class="td-style eval-cell-style" title="' +
+          escapeHtml(row.style_label) +
+          '">' +
+          escapeHtml(row.style_label) +
+          '</td>' +
+          '<td class="td-ref eval-cell-ref' +
+          (hasRef ? ' has-ref' : '') +
+          '">' +
+          escapeHtml(hasRef ? row.ref_label : '—') +
+          '</td>' +
+          '<td class="td-prompt eval-cell-prompt" title="' +
+          escapeHtml(row.prompt + ' (' + row.bpm + ' BPM)') +
+          '">' +
+          escapeHtml(row.prompt) +
+          '</td>' +
+          '<td class="td-actions">' +
+          '<div class="eval-actions-cell">' +
+          '<button type="button" class="eval-icon-btn' +
+          (starred ? ' is-starred' : '') +
+          '" data-eval-star="' +
+          escapeHtml(row.row_id) +
+          '" aria-pressed="' +
+          String(starred) +
+          '" aria-label="' +
+          (starred ? 'Unstar ' : 'Star ') +
+          escapeHtml(rowHumanLabel) +
+          '" title="' +
+          (starred ? 'Starred' : 'Keep / star') +
+          '">' +
+          (starred ? STAR_FILLED_SVG : STAR_OUTLINE_SVG) +
+          '</button>' +
+          '<button type="button" class="eval-icon-btn' +
+          (dismissed ? ' is-dismissed' : '') +
+          '" data-eval-dismiss="' +
+          escapeHtml(row.row_id) +
+          '" aria-pressed="' +
+          String(dismissed) +
+          '" aria-label="' +
+          (dismissed ? 'Restore ' : 'Filter out ') +
+          escapeHtml(rowHumanLabel) +
+          '" title="' +
+          (dismissed ? 'Restore row' : 'Dismiss row') +
+          '">' +
+          CLOSE_ICON_SVG +
+          '</button>' +
+          '<button type="button" class="eval-icon-btn" data-eval-download="' +
+          escapeHtml(row.row_id) +
+          '"' +
+          (isReady ? '' : ' disabled') +
+          ' aria-label="Download ' +
+          escapeHtml(rowHumanLabel) +
+          '" title="Download clip">' +
+          DOWNLOAD_ICON_SVG +
+          '</button>' +
+          '</div>' +
+          '</td>' +
+          '</tr>'
+        );
+      })
+      .join('');
+
+    tbody.querySelectorAll('[data-eval-play]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rid = btn.getAttribute('data-eval-play');
+        if (rid) {
+          state.focusedEvalRowId = rid;
+          togglePlayEvalRow(rid);
+        }
+      });
+    });
+
+    tbody.querySelectorAll('[data-eval-star]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rid = btn.getAttribute('data-eval-star');
+        if (rid) toggleEvalRowStar(rid);
+      });
+    });
+
+    tbody.querySelectorAll('[data-eval-dismiss]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rid = btn.getAttribute('data-eval-dismiss');
+        if (rid) toggleEvalRowDismiss(rid);
+      });
+    });
+
+    tbody.querySelectorAll('[data-eval-download]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rid = btn.getAttribute('data-eval-download');
+        if (rid) downloadSingleEvalRow(rid);
+      });
+    });
+
+    tbody.querySelectorAll('[data-eval-scrub]').forEach((scrubEl) => {
+      const rid = scrubEl.getAttribute('data-eval-scrub');
+      const row = state.evalRows.find((r) => r.row_id === rid);
+      if (!row || row.status !== 'ready' || !row.file_name) return;
+      attachScrubHandler(scrubEl, async (ratio) => {
+        const evalEl = document.getElementById('evalAudioPlayer');
+        if (!evalEl) return;
+        const entry = await ensureEvalRowAudio(state.evalId, row);
+        if (!entry || !entry.blobUrl) return;
+        if (state.activeEvalRowId !== rid || evalEl.src !== entry.blobUrl) {
+          pauseOtherPlayers('eval');
+          evalEl.src = entry.blobUrl;
+          state.activeEvalRowId = rid;
+        }
+        const total =
+          Number.isFinite(evalEl.duration) && evalEl.duration > 0
+            ? evalEl.duration
+            : Number(row.duration_sec || 30);
+        try {
+          evalEl.currentTime = ratio * total;
+        } catch (_) {}
+        syncAllPlayheads();
+      });
+    });
+
+    updateEvalToolbarAndCountdownInPlace();
+    syncAllPlayheads();
+  }
+
+  async function ensureEvalRowAudio(evalId, row) {
+    if (!evalId || !row || !row.file_name || !isModalReady()) return null;
+    const key = evalId + ':' + row.file_name;
+    const cached = state.evalAudioCache[key];
+    if (cached && cached.blobUrl && cached.bytes) return cached;
+    if (cached && cached.promise) return cached.promise;
+
+    const p = fetch(buildEvalFileUrl(state.modalEndpoint, evalId, row.file_name), {
+      method: 'GET',
+      headers: { Authorization: 'Bearer ' + state.modalPasskey },
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const buf = await res.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        const ext = row.file_name.endsWith('.wav') ? 'wav' : 'mp3';
+        const mime = ext === 'wav' ? 'audio/wav' : 'audio/mpeg';
+        const blob = new Blob([bytes], { type: mime });
+        const blobUrl = URL.createObjectURL(blob);
+        const entry = { bytes: bytes, blobUrl: blobUrl, ext: ext };
+        state.evalAudioCache[key] = entry;
+        return entry;
+      })
+      .catch(() => {
+        delete state.evalAudioCache[key];
+        return null;
+      });
+
+    state.evalAudioCache[key] = { promise: p };
+    return p;
+  }
+
+  function prefetchReadyEvalRows(limitCount) {
+    if (!state.evalId || !isModalReady()) return;
+    const maxN = limitCount || 3;
+    let queued = 0;
+    const visible = getFilteredEvalRows();
+    for (let i = 0; i < visible.length && queued < maxN; i++) {
+      const row = visible[i];
+      if (row.status !== 'ready' || !row.file_name) continue;
+      const key = state.evalId + ':' + row.file_name;
+      if (!state.evalAudioCache[key]) {
+        queued += 1;
+        ensureEvalRowAudio(state.evalId, row);
+      }
+    }
+  }
+
+  async function togglePlayEvalRow(rowId) {
+    const row = state.evalRows.find((r) => r.row_id === rowId);
+    const evalEl = document.getElementById('evalAudioPlayer');
+    if (!row || row.status !== 'ready' || !row.file_name || !evalEl) return;
+
+    if (state.playingEvalRowId === rowId && !evalEl.paused) {
+      evalEl.pause();
+      state.playingEvalRowId = null;
+      syncAllPlayheads();
+      return;
+    }
+
+    pauseOtherPlayers('eval');
+    state.focusedEvalRowId = rowId;
+    state.activeEvalRowId = rowId;
+    const entry = await ensureEvalRowAudio(state.evalId, row);
+    if (!entry || !entry.blobUrl) return;
+
+    state.playingEvalRowId = rowId;
+    if (evalEl.src !== entry.blobUrl) {
+      evalEl.src = entry.blobUrl;
+    }
+    evalEl
+      .play()
+      .then(() => {
+        startPlayheadRaf();
+      })
+      .catch(() => {
+        state.playingEvalRowId = null;
+        syncAllPlayheads();
+      });
+    renderEvalTable();
+  }
+
+  async function downloadSingleEvalRow(rowId) {
+    const row = state.evalRows.find((r) => r.row_id === rowId);
+    if (!row || row.status !== 'ready' || !row.file_name || !state.evalId) return;
+    const entry = await ensureEvalRowAudio(state.evalId, row);
+    if (!entry || !entry.bytes) return;
+    const mime = entry.ext === 'wav' ? 'audio/wav' : 'audio/mpeg';
+    const fileName =
+      String(row.row_index).padStart(2, '0') +
+      '_' +
+      cleanFileSlug(row.sweep_short || row.sweep_id, 'sweep') +
+      '_' +
+      cleanFileSlug(row.slice_id, 'style') +
+      '.' +
+      entry.ext;
+    triggerBlobDownload(new Blob([entry.bytes], { type: mime }), fileName);
+  }
+
+  async function downloadEvalZip() {
+    if (!state.evalId) return;
+    const readyVisible = getFilteredEvalRows().filter((r) => r.status === 'ready' && r.file_name);
+    if (readyVisible.length === 0) return;
+
+    const dlBtn = document.getElementById('evalDownloadZipBtn');
+    const dlLabel = document.getElementById('evalDownloadZipLabel');
+    if (dlBtn) dlBtn.disabled = true;
+    if (dlLabel) dlLabel.textContent = 'Packing ZIP…';
+
+    try {
+      const entries = [];
+      for (let i = 0; i < readyVisible.length; i++) {
+        const row = readyVisible[i];
+        const fetched = await ensureEvalRowAudio(state.evalId, row);
+        if (!fetched || !fetched.bytes) continue;
+        const fname =
+          String(row.row_index).padStart(2, '0') +
+          '_' +
+          cleanFileSlug(row.sweep_short || row.sweep_id, 'sweep') +
+          '_' +
+          cleanFileSlug(row.slice_id, 'style') +
+          '.' +
+          fetched.ext;
+        entries.push({ name: fname, bytes: fetched.bytes });
+      }
+      if (entries.length === 0) return;
+      const summary = {
+        eval_id: state.evalId,
+        filter_view: state.evalFilterView,
+        exported_clips: entries.length,
+        rows: readyVisible.map((r) => ({
+          row_index: r.row_index,
+          sweep: r.sweep_label,
+          style: r.style_label,
+          reference: r.ref_label,
+          prompt: r.prompt,
+          bpm: r.bpm,
+          starred: isEvalRowStarred(r),
+        })),
+      };
+      entries.push({
+        name: 'eval_summary.json',
+        bytes: new TextEncoder().encode(JSON.stringify(summary, null, 2) + '\n'),
+      });
+      const zipBlob = buildStoreZipBlob(entries);
+      triggerBlobDownload(zipBlob, 'style_studio_eval_' + state.evalId + '.zip');
+    } finally {
+      updateEvalToolbarAndCountdownInPlace();
+    }
+  }
+
+  function persistActiveEvalId(evalId) {
+    try {
+      if (evalId) {
+        localStorage.setItem(LS_ACTIVE_EVAL_KEY, evalId);
+      } else {
+        localStorage.removeItem(LS_ACTIVE_EVAL_KEY);
+      }
+    } catch (_) {}
+  }
+
+  function getStoredActiveEvalId() {
+    try {
+      return (localStorage.getItem(LS_ACTIVE_EVAL_KEY) || '').trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function startEvalTimer() {
+    stopEvalTimer();
+    state.evalTimerId = setInterval(() => {
+      if (!state.evalRunning) {
+        stopEvalTimer();
+        return;
+      }
+      updateModalStatus();
+      updateEvalToolbarAndCountdownInPlace();
+    }, 500);
+  }
+
+  function stopEvalTimer() {
+    if (state.evalTimerId) {
+      clearInterval(state.evalTimerId);
+      state.evalTimerId = 0;
+    }
+  }
+
+  function ingestEvalPayload(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    if (ev.eval_id) {
+      state.evalId = ev.eval_id;
+      persistActiveEvalId(ev.eval_id);
+    }
+    state.evalStatus = ev.status || state.evalStatus;
+    state.evalStage = ev.stage || state.evalStage;
+    if (Array.isArray(ev.rows) && ev.rows.length > 0) {
+      state.evalRows = ev.rows;
+    }
+    state.evalCompletedRows =
+      typeof ev.completed_rows === 'number'
+        ? ev.completed_rows
+        : state.evalRows.filter((r) => r.status === 'ready').length;
+    state.evalTotalRows = typeof ev.total_rows === 'number' ? ev.total_rows : state.evalRows.length || 21;
+    if (typeof ev.avg_clip_sec === 'number' && ev.avg_clip_sec > 0) {
+      state.evalAvgClipSec = ev.avg_clip_sec;
+    }
+    if (typeof ev.estimated_remaining_sec === 'number') {
+      state.evalServerRemainingSec = ev.estimated_remaining_sec;
+      state.evalPollSyncAt = Date.now();
+    }
+    const nextActiveRow = ev.active_row_id || null;
+    if (nextActiveRow !== state.evalActiveRenderRowId) {
+      state.evalActiveRenderRowId = nextActiveRow;
+      state.evalActiveRowStartedAt = Date.now();
+    }
+    if (Array.isArray(ev.profiles_ready)) {
+      state.pretrainStatus = Object.assign({}, state.pretrainStatus || {}, {
+        profiles_completed: ev.profiles_ready,
+        profiles_total: getTotalStyleProfilesCount(),
+      });
+    }
+    prefetchReadyEvalRows(3);
+  }
+
+  async function fetchEvalStatusOnce(evalId) {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const tId = ctrl ? setTimeout(() => ctrl.abort(), GENERATE_POLL_REQ_TIMEOUT_MS) : 0;
+    try {
+      return await fetch(buildEvalStatusUrl(state.modalEndpoint, evalId), {
+        method: 'GET',
+        headers: { Authorization: 'Bearer ' + state.modalPasskey },
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+    } finally {
+      if (tId) clearTimeout(tId);
+    }
+  }
+
+  async function pollEvalUntilDone(evalId, evalToken) {
+    let failures = 0;
+    const deadlineMs = Date.now() + 35 * 60 * 1000;
+
+    while (Date.now() < deadlineMs) {
+      if (evalToken !== state.evalRunToken || !isModalReady()) return;
+      await sleepMs(getPollIntervalMs());
+      if (evalToken !== state.evalRunToken || !isModalReady()) return;
+
+      let res = null;
+      try {
+        res = await fetchEvalStatusOnce(evalId);
+      } catch (_) {
+        res = null;
+      }
+      if (evalToken !== state.evalRunToken) return;
+
+      if (!res || !res.ok) {
+        if (res && (res.status === 401 || res.status === 403)) {
+          state.modalAuthError = true;
+          openModalPopover('Invalid passkey.', false, false);
+          return;
+        }
+        failures += 1;
+        if (failures <= MAX_GENERATE_POLL_RETRIES) continue;
+        openModalPopover('Lost connection while polling eval suite.', false, false);
+        return;
+      }
+
+      const ev = await res.json().catch(() => null);
+      if (!ev || typeof ev !== 'object') continue;
+      failures = 0;
+      ingestEvalPayload(ev);
+      updateModalStatus();
+      renderEvalTable();
+
+      if (ev.status === 'ready') {
+        return;
+      }
+      if (ev.status === 'error' || ev.ok === false) {
+        openModalPopover(ev.error || 'Eval suite failed.', false, false);
+        return;
+      }
+    }
+  }
+
+  function closeEvalRecentMenu() {
+    const menu = document.getElementById('evalRecentMenu');
+    const btn = document.getElementById('evalRecentBtn');
+    state.evalRecentMenuOpen = false;
+    if (menu) menu.hidden = true;
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function renderEvalRecentMenu() {
+    const menu = document.getElementById('evalRecentMenu');
+    if (!menu) return;
+    if (!Array.isArray(state.evalRecentRuns) || state.evalRecentRuns.length === 0) {
+      menu.innerHTML = '';
+      updateEvalToolbarAndCountdownInPlace();
+      return;
+    }
+    menu.innerHTML = state.evalRecentRuns
+      .map((run) => {
+        const isCurrent = Boolean(state.evalId && run.eval_id === state.evalId);
+        const timeStr = formatShortRunTime(run.created_at || run.updated_at) || 'Eval';
+        const isLive = run.status === 'queued' || run.status === 'running';
+        const countBit =
+          (isLive ? 'Live ' : '') + (run.completed_rows || 0) + '/' + (run.total_rows || 21);
+        return (
+          '<button type="button" role="menuitem" class="recent-run-item' +
+          (isCurrent ? ' is-current' : '') +
+          '" data-recent-eval="' +
+          escapeHtml(run.eval_id) +
+          '">' +
+          '<span class="recent-run-top">' +
+          '<span class="recent-run-slice">ACE-Step 30s (' +
+          escapeHtml(timeStr) +
+          ')</span>' +
+          '<span class="recent-run-meta num-readout">' +
+          escapeHtml(countBit) +
+          '</span>' +
+          '</span>' +
+          '<span class="recent-run-prompt">Flowing Wave + Ref + Matched styles</span>' +
+          '</button>'
+        );
+      })
+      .join('');
+
+    menu.querySelectorAll('[data-recent-eval]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const eid = btn.getAttribute('data-recent-eval');
+        closeEvalRecentMenu();
+        if (eid) {
+          loadEvalById(eid, { resumeIfRunning: true });
+        }
+      });
+    });
+    updateEvalToolbarAndCountdownInPlace();
+  }
+
+  function openEvalRecentMenu() {
+    const menu = document.getElementById('evalRecentMenu');
+    const btn = document.getElementById('evalRecentBtn');
+    if (!menu || !btn || !state.evalRecentRuns.length) return;
+    renderEvalRecentMenu();
+    state.evalRecentMenuOpen = true;
+    menu.hidden = false;
+    btn.setAttribute('aria-expanded', 'true');
+  }
+
+  async function loadEvalById(evalId, opts) {
+    const options = opts || {};
+    if (!isModalReady() || !evalId) return;
+    try {
+      const res = await fetchEvalStatusOnce(evalId);
+      if (!res.ok) return;
+      const ev = await res.json().catch(() => null);
+      if (!ev || typeof ev !== 'object') return;
+
+      const evalToken = ++state.evalRunToken;
+      const evalEl = document.getElementById('evalAudioPlayer');
+      if (evalEl && !evalEl.paused) evalEl.pause();
+      state.playingEvalRowId = null;
+      state.activeEvalRowId = null;
+      ingestEvalPayload(ev);
+
+      const isLive = ev.status === 'queued' || ev.status === 'running';
+      if (isLive && options.resumeIfRunning !== false) {
+        state.evalRunning = true;
+        startEvalTimer();
+        updateModalStatus();
+        renderEvalTable();
+        try {
+          await pollEvalUntilDone(evalId, evalToken);
+        } finally {
+          if (evalToken === state.evalRunToken) {
+            stopEvalTimer();
+            state.evalRunning = false;
+            state.evalActiveRenderRowId = null;
+            updateModalStatus();
+            renderEvalTable();
+            refreshRecentEvals({ autoRestoreIfEmpty: false });
+          }
+        }
+        return;
+      }
+
+      renderEvalRecentMenu();
+      renderEvalTable();
+    } catch (_) {}
+  }
+
+  async function refreshRecentEvals(opts) {
+    const options = opts || {};
+    if (!isModalReady()) {
+      state.evalRecentRuns = [];
+      closeEvalRecentMenu();
+      updateEvalToolbarAndCountdownInPlace();
+      return;
+    }
+    try {
+      const res = await fetch(buildEndpointRouteUrl(state.modalEndpoint, '/eval/recent'), {
+        method: 'GET',
+        headers: { Authorization: 'Bearer ' + state.modalPasskey },
+      });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (!data || !Array.isArray(data.runs)) return;
+      state.evalRecentRuns = data.runs;
+      renderEvalRecentMenu();
+
+      const hasReadyEvalRows = state.evalRows.some((r) => r.status === 'ready');
+      if (options.autoRestoreIfEmpty && !state.evalRunning && !hasReadyEvalRows) {
+        const storedId = getStoredActiveEvalId();
+        const activeId =
+          data.active_eval_id ||
+          (storedId &&
+          data.runs.some((r) => r.eval_id === storedId && (r.status === 'queued' || r.status === 'running'))
+            ? storedId
+            : '');
+        if (activeId) {
+          await loadEvalById(activeId, { resumeIfRunning: true });
+          return;
+        }
+        const readyId =
+          (storedId && data.runs.some((r) => r.eval_id === storedId && r.status === 'ready')
+            ? storedId
+            : '') || data.latest_ready_eval_id;
+        if (readyId) {
+          await loadEvalById(readyId, { resumeIfRunning: false });
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function runModalEvalSuite() {
+    if (!isModalReady()) {
+      openModalPopover('', false, true);
+      return;
+    }
+    if (state.evalRunning) return;
+
+    const evalToken = ++state.evalRunToken;
+    pauseOtherPlayers('none');
+    closeEvalRecentMenu();
+    state.playingEvalRowId = null;
+    state.activeEvalRowId = null;
+    state.evalRows = buildClientEvalPlan(state.manifest);
+    state.evalCompletedRows = 0;
+    state.evalTotalRows = state.evalRows.length || 21;
+    state.evalAvgClipSec = 7.5;
+    state.evalServerRemainingSec = (state.evalTotalRows || 21) * 7.5 + 9;
+    state.evalPollSyncAt = Date.now();
+    state.evalActiveRenderRowId = state.evalRows[0] ? state.evalRows[0].row_id : null;
+    state.evalActiveRowStartedAt = Date.now();
+    state.evalRunning = true;
+    startEvalTimer();
+    updateModalStatus();
+    renderEvalTable();
+
+    try {
+      const res = await fetch(buildEndpointRouteUrl(state.modalEndpoint, '/eval/run'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + state.modalPasskey,
+        },
+        body: JSON.stringify({
+          duration_sec: 30,
+          sweeps: ['flowing_wave_prompt', 'flowing_wave_ref', 'matched_style_prompt'],
+          force: true,
+        }),
+      });
+      if (evalToken !== state.evalRunToken) return;
+
+      if (res.status === 401 || res.status === 403) {
+        state.modalAuthError = true;
+        openModalPopover('Invalid passkey.', false, false);
+        return;
+      }
+      if (res.status === 404) {
+        openModalPopover('Update Modal worker: git pull && .venv/bin/modal deploy backends/modal_worker.py', false, false);
+        return;
+      }
+      const ev = await res.json().catch(() => null);
+      if (!res.ok || !ev || ev.ok === false) {
+        openModalPopover((ev && (ev.error || ev.detail)) || 'Could not start eval suite.', false, false);
+        return;
+      }
+      ingestEvalPayload(ev);
+      updateModalStatus();
+      renderEvalTable();
+
+      if (ev.eval_id && (ev.status === 'queued' || ev.status === 'running')) {
+        await pollEvalUntilDone(ev.eval_id, evalToken);
+      }
+    } catch (_) {
+      if (evalToken !== state.evalRunToken) return;
+      openModalPopover('Could not reach Modal endpoint.', false, false);
+    } finally {
+      if (evalToken === state.evalRunToken) {
+        stopEvalTimer();
+        state.evalRunning = false;
+        state.evalActiveRenderRowId = null;
+        updateModalStatus();
+        renderEvalTable();
+        refreshRecentEvals({ autoRestoreIfEmpty: false });
+      }
+    }
+  }
+
+  function setWorkspaceView(view) {
+    const next = view === 'eval' ? 'eval' : 'audition';
+    state.activeView = next;
+    try {
+      localStorage.setItem(LS_ACTIVE_VIEW_KEY, next);
+    } catch (_) {}
+
+    const audBtn = document.getElementById('viewAuditionBtn');
+    const evalBtn = document.getElementById('viewEvalBtn');
+    const audPane = document.getElementById('auditionWorkspace');
+    const evalPane = document.getElementById('evalSuiteView');
+
+    const isEval = next === 'eval';
+    if (audBtn) {
+      audBtn.classList.toggle('active', !isEval);
+      audBtn.setAttribute('aria-selected', String(!isEval));
+    }
+    if (evalBtn) {
+      evalBtn.classList.toggle('active', isEval);
+      evalBtn.setAttribute('aria-selected', String(isEval));
+    }
+    if (audPane) audPane.hidden = isEval;
+    if (evalPane) evalPane.hidden = !isEval;
+
+    if (isEval) {
+      renderEvalTable();
+    } else {
+      renderStage();
     }
   }
 
@@ -2952,10 +4374,22 @@
       });
     }
 
+    const evalAudioEl = document.getElementById('evalAudioPlayer');
+    if (evalAudioEl) {
+      evalAudioEl.addEventListener('timeupdate', syncAllPlayheads);
+      evalAudioEl.addEventListener('loadedmetadata', syncAllPlayheads);
+      evalAudioEl.addEventListener('pause', syncAllPlayheads);
+      evalAudioEl.addEventListener('play', startPlayheadRaf);
+      evalAudioEl.addEventListener('ended', () => {
+        state.playingEvalRowId = null;
+        syncAllPlayheads();
+      });
+    }
+
     modalStatusBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       if (modalPopover.hidden) {
-        openModalPopover('', false);
+        openModalPopover('', false, false);
       } else {
         closeModalPopover();
       }
@@ -2987,14 +4421,20 @@
         localStorage.setItem(LS_PASSKEY_KEY, state.modalPasskey);
       } catch (_) {}
 
-      const shouldRun = state.pendingGenerateAfterSave;
+      const shouldRunGen = state.pendingGenerateAfterSave;
+      const shouldRunEval = state.pendingEvalAfterSave;
       closeModalPopover();
       updateModalStatus();
       refreshPretrainStatus();
-      if (shouldRun) {
+      if (shouldRunGen) {
         runModalGeneration();
+        refreshRecentEvals({ autoRestoreIfEmpty: true });
+      } else if (shouldRunEval) {
+        runModalEvalSuite();
+        refreshRecentRuns({ autoRestoreIfEmpty: true });
       } else {
         refreshRecentRuns({ autoRestoreIfEmpty: true });
+        refreshRecentEvals({ autoRestoreIfEmpty: true });
       }
     }
 
@@ -3015,11 +4455,16 @@
     modalClearBtn.addEventListener('click', () => {
       clearPretrainPoll();
       stopGeneratingTimer();
+      stopEvalTimer();
       state.generateRunToken += 1;
+      state.evalRunToken += 1;
       state.generating = false;
+      state.evalRunning = false;
       state.generateJobId = null;
       state.generateActiveLaneId = null;
+      state.evalActiveRenderRowId = null;
       state.recentRuns = [];
+      state.evalRecentRuns = [];
       state.stageNoteText = '';
       state.modalEndpoint = '';
       state.modalPasskey = '';
@@ -3027,23 +4472,28 @@
       state.modalAuthError = false;
       state.pretrainStatus = null;
       persistActiveJobId('');
+      persistActiveEvalId('');
       try {
         localStorage.removeItem(LS_ENDPOINT_KEY);
         localStorage.removeItem(LS_PASSKEY_KEY);
       } catch (_) {}
       closeRecentMenu();
+      closeEvalRecentMenu();
       closeModalPopover();
       updateModalStatus();
       renderStage();
+      renderEvalTable();
     });
 
     const generateBtn = document.getElementById('generateAllBtn');
+    const runEvalBtn = document.getElementById('runEvalSuiteBtn');
     document.addEventListener('click', (e) => {
       if (
         !modalPopover.hidden &&
         !modalPopover.contains(e.target) &&
         !modalStatusBtn.contains(e.target) &&
-        !generateBtn.contains(e.target)
+        !(generateBtn && generateBtn.contains(e.target)) &&
+        !(runEvalBtn && runEvalBtn.contains(e.target))
       ) {
         closeModalPopover();
       }
@@ -3377,6 +4827,130 @@
       }
       runModalGeneration();
     });
+
+    // Top view switcher & Eval Suite controls
+    const viewAuditionBtn = document.getElementById('viewAuditionBtn');
+    const viewEvalBtn = document.getElementById('viewEvalBtn');
+    if (viewAuditionBtn) {
+      viewAuditionBtn.addEventListener('click', () => setWorkspaceView('audition'));
+    }
+    if (viewEvalBtn) {
+      viewEvalBtn.addEventListener('click', () => setWorkspaceView('eval'));
+    }
+
+    if (runEvalBtn) {
+      runEvalBtn.addEventListener('click', () => {
+        runModalEvalSuite();
+      });
+    }
+
+    const evalDlZipBtn = document.getElementById('evalDownloadZipBtn');
+    if (evalDlZipBtn) {
+      evalDlZipBtn.addEventListener('click', () => {
+        downloadEvalZip();
+      });
+    }
+
+    ['evalFilterActiveBtn', 'evalFilterStarredBtn', 'evalFilterAllBtn'].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (!btn) return;
+      btn.addEventListener('click', () => {
+        const v = btn.getAttribute('data-eval-view') || 'active';
+        state.evalFilterView = v;
+        renderEvalTable();
+      });
+    });
+
+    const sweepSel = document.getElementById('evalSweepFilterSelect');
+    if (sweepSel) {
+      sweepSel.addEventListener('change', () => {
+        state.evalFilterSweep = sweepSel.value || 'all';
+        renderEvalTable();
+      });
+    }
+    const styleSel = document.getElementById('evalStyleFilterSelect');
+    if (styleSel) {
+      styleSel.addEventListener('change', () => {
+        state.evalFilterStyle = styleSel.value || 'all';
+        renderEvalTable();
+      });
+    }
+    const refSel = document.getElementById('evalRefFilterSelect');
+    if (refSel) {
+      refSel.addEventListener('change', () => {
+        state.evalFilterRef = refSel.value || 'all';
+        renderEvalTable();
+      });
+    }
+
+    const evalRecentAnchor = document.getElementById('evalRecentAnchor');
+    const evalRecentBtn = document.getElementById('evalRecentBtn');
+    if (evalRecentBtn) {
+      evalRecentBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (state.evalRecentMenuOpen) {
+          closeEvalRecentMenu();
+        } else {
+          openEvalRecentMenu();
+        }
+      });
+    }
+    document.addEventListener('click', (e) => {
+      if (state.evalRecentMenuOpen && evalRecentAnchor && !evalRecentAnchor.contains(e.target)) {
+        closeEvalRecentMenu();
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.evalRecentMenuOpen) {
+        closeEvalRecentMenu();
+        if (evalRecentBtn) evalRecentBtn.focus();
+      }
+    });
+
+    // Rapid-audition keyboard navigation in Eval Suite (ArrowDown / ArrowUp / Space)
+    document.addEventListener('keydown', (e) => {
+      if (state.activeView !== 'eval') return;
+      if (!modalPopover.hidden) return;
+      const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      const visible = getFilteredEvalRows();
+      if (visible.length === 0) return;
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const curId = state.focusedEvalRowId || state.playingEvalRowId || state.activeEvalRowId;
+        let idx = visible.findIndex((r) => r.row_id === curId);
+        if (idx === -1) {
+          idx = e.key === 'ArrowDown' ? 0 : visible.length - 1;
+        } else {
+          idx = e.key === 'ArrowDown' ? Math.min(visible.length - 1, idx + 1) : Math.max(0, idx - 1);
+        }
+        const nextRow = visible[idx];
+        if (!nextRow) return;
+        state.focusedEvalRowId = nextRow.row_id;
+        const evalEl = document.getElementById('evalAudioPlayer');
+        const wasPlaying = Boolean(evalEl && !evalEl.paused);
+        renderEvalTable();
+        const domRow = document.querySelector('[data-eval-row="' + nextRow.row_id + '"]');
+        if (domRow && domRow.scrollIntoView) {
+          domRow.scrollIntoView({ block: 'nearest' });
+        }
+        if (wasPlaying && nextRow.status === 'ready') {
+          togglePlayEvalRow(nextRow.row_id);
+        }
+      } else if (e.key === ' ' && (!tag || tag === 'BODY' || tag === 'DIV' || tag === 'TR' || tag === 'TD')) {
+        const targetId =
+          state.focusedEvalRowId ||
+          state.playingEvalRowId ||
+          state.activeEvalRowId ||
+          (visible.find((r) => r.status === 'ready') || {}).row_id;
+        if (targetId) {
+          e.preventDefault();
+          togglePlayEvalRow(targetId);
+        }
+      }
+    });
   }
 
   function initThemeControl() {
@@ -3452,22 +5026,27 @@
     loadStoredUploads(),
   ]).then(([manifest]) => {
     state.manifest = manifest;
+    state.evalRows = buildClientEvalPlan(manifest);
     manifest.picker_albums.forEach((a) => {
       state.enabledAlbums.add(a.id);
     });
     if (state.customRefTracks.length > 0) {
       state.enabledAlbums.add('uploaded');
     }
+    populateEvalStyleFilter();
     updateModalStatus();
     renderProfiles();
     renderPromptPresets();
     renderAlbumFilterMenu();
     renderTrackList();
     renderStage();
+    renderEvalTable();
     wireControls();
+    setWorkspaceView(state.activeView);
     if (isModalReady()) {
       refreshPretrainStatus();
       refreshRecentRuns({ autoRestoreIfEmpty: true });
+      refreshRecentEvals({ autoRestoreIfEmpty: true });
     }
   });
 })();

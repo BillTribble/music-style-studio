@@ -4,34 +4,40 @@
 Architecture:
   - `api` (lightweight CPU FastAPI gateway): enforces CORS + constant-time `Authorization: Bearer <STUDIO_PASSKEY>`
     (`modal.Secret.from_name("personal-style-studio-auth")`) BEFORE waking any GPU container.
-    Exposes `/health`, `/pretrain/status`, `/pretrain` (async background spawn), and `/generate` (`/`).
+    Exposes `/health`, `/pretrain/status`, `/pretrain` (async background spawn), `/generate` (async `.spawn()` when
+    `async_job=true` + synchronous backward-compat fallback), `/generate/async`, and `/generate/status`.
   - `pretrain_all` / `run_pretrain_job` (one-time NVIDIA L4 GPU training job):
     Pulls all 52 full-length released tracks from `BillTribble/music-map` GitHub Releases (or local `--tracks-dir`
     lossless masters) into persistent `modal.Volume.from_name("personal-style-studio-models")`, builds per-profile
     CLAP 512-dim style embedding banks + medoid reference stems, and trains real `peft` LoRA adapters for
     `ACE-Step` (`ACEStepTransformer2DModel`) and `MusicGen` (`MusicgenForConditionalGeneration`) across all 5 profiles.
-  - `render_audition` (NVIDIA L4 GPU inference worker, scales to 0 replicas when idle):
+  - `run_generate_job` / `render_audition` (NVIDIA L4 GPU inference worker, scales to 0 replicas when idle):
     Loads pre-trained profile artifacts & LoRA weights from `/models/profiles/<slice_id>` (plus optional custom
-    `reference_audio_b64` uploads or `reference_track` windows) and generates all 4 lanes in seconds with zero retraining.
+    `reference_audio_b64` uploads or `reference_track` windows) and commits progressive per-lane audio updates to
+    `/models/jobs/<job_id>.json` so each lane unlocks immediately in the UI without ever hitting HTTP gateway timeouts.
 """
 
 import argparse
+import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hmac
+import inspect
 import io
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import urllib.parse
 import urllib.request
 import wave
@@ -50,7 +56,19 @@ SECRET_NAME = "personal-style-studio-auth"
 VOLUME_NAME = "personal-style-studio-models"
 
 SLUG_RE = re.compile(r"^[a-zA-Z0-9_-]{1,80}$")
+JOB_ID_RE = re.compile(r"^gen_[a-z0-9_]{10,48}$")
+RENDER_FILE_RE = re.compile(r"^[a-zA-Z0-9._-]{3,120}\.(mp3|wav|json)$")
 MAX_REF_AUDIO_B64_CHARS = 16_000_000  # ~12 MiB decoded audio ceiling
+GENERATE_JOB_TTL_SEC = 3600  # Clean up finished/old job files older than 1 hour
+GENERATE_JOB_STALE_SEC = 1320  # 22m ceiling (> 20m GPU worker timeout)
+MAX_RENDER_BUNDLES = 25  # Keep last 25 render folders in `/models/renders/`
+
+LANE_FILE_SLUGS = {
+    "lane_1_acestep_lora": "01_ace_step",
+    "lane_2_stable_audio_lora": "02_stable_audio",
+    "lane_3_zero_shot_dual": "03_heartmula",
+    "lane_4_musicgen_style": "04_musicgen_style",
+}
 
 ALLOWED_AUDIO_URL_HOSTS = frozenset({
     "github.com",
@@ -256,11 +274,487 @@ def load_manifest() -> dict:
     return data
 
 
+_VOLUME_RELOAD_LOCK = threading.Lock()
+_VOLUME_LAST_RELOAD_MONO: Dict[int, float] = {}
+_ASYNC_RELOAD_LOCKS: Dict[int, asyncio.Lock] = {}
+_VOLUME_LAST_ASYNC_RELOAD_MONO: Dict[int, float] = {}
+
+
+async def _call_modal_aio(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Prefer Modal's native `.aio(...)` async interface in `async def` routes (0 `AsyncUsageWarning`s)."""
+    aio = getattr(fn, "aio", None)
+    if callable(aio):
+        return await aio(*args, **kwargs)
+    res = fn(*args, **kwargs)
+    if inspect.isawaitable(res):
+        return await res
+    return res
+
+
+async def _reload_volume_async(volume: Any, min_interval_sec: float = 1.5) -> bool:
+    """Non-blocking, debounced `await volume.reload.aio()` for FastAPI routes."""
+    if volume is None or not hasattr(volume, "reload"):
+        return False
+    loop_id = id(asyncio.get_running_loop())
+    lock = _ASYNC_RELOAD_LOCKS.get(loop_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ASYNC_RELOAD_LOCKS[loop_id] = lock
+    async with lock:
+        vid = id(volume)
+        now_mono = time.monotonic()
+        last = _VOLUME_LAST_ASYNC_RELOAD_MONO.get(vid, -9999.0)
+        if min_interval_sec > 0.0 and (now_mono - last) < min_interval_sec:
+            return False
+        try:
+            await _call_modal_aio(volume.reload)
+            _VOLUME_LAST_ASYNC_RELOAD_MONO[vid] = time.monotonic()
+            return True
+        except Exception:
+            return False
+
+
+async def _commit_volume_async(volume: Any) -> bool:
+    """Non-blocking `await volume.commit.aio()` for FastAPI routes."""
+    if volume is None or not hasattr(volume, "commit"):
+        return False
+    try:
+        await _call_modal_aio(volume.commit)
+        return True
+    except Exception:
+        return False
+
+
+def reload_volume_safe(volume: Any, min_interval_sec: float = 1.0) -> bool:
+    """Thread-safe, debounced Modal Volume reload so concurrent status polls never block or lock-race."""
+    if volume is None or not hasattr(volume, "reload"):
+        return False
+    with _VOLUME_RELOAD_LOCK:
+        vid = id(volume)
+        now_mono = time.monotonic()
+        last = _VOLUME_LAST_RELOAD_MONO.get(vid, -9999.0)
+        if min_interval_sec > 0.0 and (now_mono - last) < min_interval_sec:
+            return False
+        try:
+            volume.reload()
+            _VOLUME_LAST_RELOAD_MONO[vid] = time.monotonic()
+            return True
+        except Exception:
+            return False
+
+
 def atomic_write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def make_generate_job_id() -> str:
+    return f"gen_{int(time.time())}_{secrets.token_hex(6)}"
+
+
+def is_valid_job_id(job_id: Any) -> bool:
+    return bool(isinstance(job_id, str) and JOB_ID_RE.match(job_id.strip()))
+
+
+def cleanup_old_generate_jobs(root: Optional[Path] = None, max_age_sec: int = GENERATE_JOB_TTL_SEC) -> int:
+    """Remove job status JSON files older than max_age_sec (default 1 hour) from `/models/jobs`."""
+    jobs_dir = (root or models_root()) / "jobs"
+    if not jobs_dir.exists():
+        return 0
+    cutoff = time.time() - max(60, int(max_age_sec))
+    removed = 0
+    for entry in jobs_dir.iterdir():
+        if not entry.is_file():
+            continue
+        if not (entry.suffix == ".json" or ".tmp." in entry.name):
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _compact_ts_from_iso(iso_str: Optional[str]) -> str:
+    s = re.sub(r"[^0-9]", "", str(iso_str or ""))
+    return (s[:8] + "_" + s[8:14]) if len(s) >= 14 else datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+
+
+def _find_render_dir_for_job(job_id: str, root: Optional[Path] = None) -> Optional[Path]:
+    if not is_valid_job_id(job_id):
+        return None
+    renders_root = (root or models_root()) / "renders"
+    if not renders_root.exists():
+        return None
+    suffix = f"_{job_id.strip()}"
+    for entry in renders_root.iterdir():
+        if entry.is_dir() and entry.name.endswith(suffix):
+            return entry
+    return None
+
+
+def prune_old_render_bundles(root: Optional[Path] = None, max_bundles: int = MAX_RENDER_BUNDLES) -> int:
+    renders_root = (root or models_root()) / "renders"
+    if not renders_root.exists():
+        return 0
+    dirs = [d for d in renders_root.iterdir() if d.is_dir()]
+    if len(dirs) <= max_bundles:
+        return 0
+    dirs.sort(key=lambda d: d.name, reverse=True)
+    removed = 0
+    for old_dir in dirs[max_bundles:]:
+        try:
+            shutil.rmtree(old_dir, ignore_errors=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def persist_render_bundle(
+    job_id: str,
+    *,
+    status: str,
+    stage: str,
+    clean_req: dict,
+    lanes: List[dict],
+    created_at: str,
+    updated_at: str,
+    updated_epoch: float,
+    pretrained: bool,
+    profiles_ready: List[str],
+    error: Optional[str] = None,
+    root: Optional[Path] = None,
+) -> Tuple[str, List[dict]]:
+    """Save generated `.mp3`/`.wav` files + `metadata.json` under `/models/renders/<ts>_<slice>_<job_id>/`."""
+    base = root or models_root()
+    sid = safe_slug(clean_req.get("slice_id"), default="psychedailies")
+    existing_dir = _find_render_dir_for_job(job_id, root=base)
+    if existing_dir is not None:
+        rdir = existing_dir
+    else:
+        ts_slug = _compact_ts_from_iso(created_at)
+        rdir = base / "renders" / f"{ts_slug}_{sid}_{job_id.strip()}"
+    rdir.mkdir(parents=True, exist_ok=True)
+
+    enriched_lanes: List[dict] = []
+    meta_lanes: List[dict] = []
+    for idx, item in enumerate(lanes, start=1):
+        if not isinstance(item, dict) or not item.get("lane_id"):
+            continue
+        lane_copy = dict(item)
+        lid = str(item["lane_id"])
+        slug = LANE_FILE_SLUGS.get(lid, f"0{idx}_{safe_slug(lid, 'lane')}")
+        audio_uri = str(item.get("audio_url") or "")
+        ext = ".wav" if audio_uri.startswith("data:audio/wav") or audio_uri.startswith("data:audio/x-wav") else ".mp3"
+        fname = f"{sid}_{slug}{ext}"
+        fpath = rdir / fname
+        if audio_uri and not fpath.exists():
+            raw_bytes, _ = _strip_data_uri_b64(audio_uri)
+            if raw_bytes:
+                tmp_audio = rdir / f".{fname}.tmp.{os.getpid()}.{threading.get_ident()}"
+                tmp_audio.write_bytes(raw_bytes)
+                os.replace(tmp_audio, fpath)
+        lane_copy["file_name"] = fname
+        lane_copy["render_dir"] = rdir.name
+        enriched_lanes.append(lane_copy)
+        meta_lanes.append({
+            "lane_id": lid,
+            "title": lane_copy.get("title", lid),
+            "duration_sec": lane_copy.get("duration_sec", 0),
+            "pretrained_lora": bool(lane_copy.get("pretrained_lora")),
+            "file_name": fname,
+        })
+
+    meta_payload = {
+        "ok": status != "error",
+        "job_id": job_id.strip(),
+        "render_dir": rdir.name,
+        "status": status,
+        "stage": stage,
+        "lanes_completed": len(meta_lanes),
+        "lanes_total": len(LANE_DEFS),
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "updated_epoch": updated_epoch,
+        "backend": "modal",
+        "gpu": "L4",
+        "slice_id": sid,
+        "input_mode": clean_req.get("input_mode", "prompt_only"),
+        "prompt": clean_req.get("prompt", ""),
+        "bpm": clean_req.get("bpm", 120),
+        "duration_sec": clean_req.get("duration_sec", 45),
+        "pretrained": pretrained,
+        "profiles_ready": profiles_ready,
+        "lanes": meta_lanes,
+        "error": error,
+    }
+    atomic_write_json(rdir / "metadata.json", meta_payload)
+    prune_old_render_bundles(root=base, max_bundles=MAX_RENDER_BUNDLES)
+    return rdir.name, enriched_lanes
+
+
+def _hydrate_job_from_render_dir(rdir: Path) -> Optional[dict]:
+    meta_file = rdir / "metadata.json"
+    if not meta_file.exists():
+        return None
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(meta, dict):
+        return None
+    hydrated_lanes: List[dict] = []
+    for lm in meta.get("lanes") or []:
+        fname = str(lm.get("file_name") or "")
+        if not RENDER_FILE_RE.match(fname):
+            continue
+        fpath = rdir / fname
+        if not fpath.exists():
+            continue
+        mime = "audio/wav" if fname.endswith(".wav") else "audio/mpeg"
+        b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
+        hydrated_lanes.append({
+            "lane_id": lm.get("lane_id"),
+            "title": lm.get("title"),
+            "duration_sec": lm.get("duration_sec", 0),
+            "pretrained_lora": bool(lm.get("pretrained_lora")),
+            "file_name": fname,
+            "render_dir": rdir.name,
+            "audio_url": f"data:{mime};base64,{b64}",
+        })
+    out = dict(meta)
+    out["async_job"] = True
+    out["active_lane_id"] = None
+    out["lanes"] = hydrated_lanes
+    out["lanes_completed"] = len(hydrated_lanes)
+    return out
+
+
+def read_render_file_bytes(job_id: str, file_name: str, root: Optional[Path] = None) -> Optional[Tuple[bytes, str, str]]:
+    if not is_valid_job_id(job_id) or not RENDER_FILE_RE.match(str(file_name or "")):
+        return None
+    rdir = _find_render_dir_for_job(job_id, root=root)
+    if rdir is None:
+        return None
+    resolved_dir = rdir.resolve()
+    target = (rdir / file_name).resolve()
+    if target.parent != resolved_dir or not target.is_file():
+        return None
+    media_type = (
+        "audio/wav"
+        if file_name.endswith(".wav")
+        else ("application/json" if file_name.endswith(".json") else "audio/mpeg")
+    )
+    return target.read_bytes(), media_type, file_name
+
+
+def list_recent_generate_runs(limit: int = 15, root: Optional[Path] = None) -> dict:
+    base = root or models_root()
+    by_id: Dict[str, dict] = {}
+
+    renders_root = base / "renders"
+    if renders_root.exists():
+        for entry in renders_root.iterdir():
+            meta_file = entry / "metadata.json"
+            if not entry.is_dir() or not meta_file.exists():
+                continue
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            jid = str(meta.get("job_id") or "")
+            if not is_valid_job_id(jid):
+                continue
+            by_id[jid] = {
+                "job_id": jid,
+                "render_dir": entry.name,
+                "status": meta.get("status", "ready"),
+                "stage": meta.get("stage", ""),
+                "created_at": meta.get("created_at"),
+                "updated_at": meta.get("updated_at"),
+                "updated_epoch": float(meta.get("updated_epoch") or 0.0),
+                "slice_id": meta.get("slice_id", "psychedailies"),
+                "prompt": str(meta.get("prompt") or "")[:160],
+                "bpm": meta.get("bpm", 120),
+                "duration_sec": meta.get("duration_sec", 45),
+                "lanes_completed": int(meta.get("lanes_completed") or len(meta.get("lanes") or [])),
+                "lanes_total": int(meta.get("lanes_total") or len(LANE_DEFS)),
+                "files": [str(l.get("file_name")) for l in (meta.get("lanes") or []) if l.get("file_name")],
+            }
+
+    jobs_dir = base / "jobs"
+    if jobs_dir.exists():
+        for jfile in jobs_dir.glob("gen_*.json"):
+            try:
+                jdata = json.loads(jfile.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            jid = str(jdata.get("job_id") or "")
+            if not is_valid_job_id(jid):
+                continue
+            st = str(jdata.get("status") or "")
+            epoch = float(jdata.get("updated_epoch") or 0.0)
+            if st in ("queued", "running") and (time.time() - epoch) > GENERATE_JOB_STALE_SEC:
+                st = "error"
+            prev = by_id.get(jid) or {}
+            if not prev or epoch >= float(prev.get("updated_epoch") or 0.0):
+                by_id[jid] = {
+                    "job_id": jid,
+                    "render_dir": jdata.get("render_dir") or prev.get("render_dir") or "",
+                    "status": st,
+                    "stage": jdata.get("stage", ""),
+                    "created_at": jdata.get("created_at") or prev.get("created_at"),
+                    "updated_at": jdata.get("updated_at") or prev.get("updated_at"),
+                    "updated_epoch": epoch,
+                    "slice_id": jdata.get("slice_id", prev.get("slice_id", "psychedailies")),
+                    "prompt": str(jdata.get("prompt") or prev.get("prompt") or "")[:160],
+                    "bpm": jdata.get("bpm", prev.get("bpm", 120)),
+                    "duration_sec": jdata.get("duration_sec", prev.get("duration_sec", 45)),
+                    "lanes_completed": int(jdata.get("lanes_completed") or len(jdata.get("lanes") or [])),
+                    "lanes_total": int(jdata.get("lanes_total") or len(LANE_DEFS)),
+                    "files": [
+                        str(l.get("file_name"))
+                        for l in (jdata.get("lanes") or [])
+                        if isinstance(l, dict) and l.get("file_name")
+                    ] or prev.get("files", []),
+                }
+
+    runs = sorted(
+        by_id.values(),
+        key=lambda r: (float(r.get("updated_epoch") or 0.0), str(r.get("created_at") or "")),
+        reverse=True,
+    )
+    active_job_id = next((r["job_id"] for r in runs if r.get("status") in ("queued", "running")), None)
+    latest_ready_job_id = next(
+        (r["job_id"] for r in runs if r.get("status") == "ready" and int(r.get("lanes_completed") or 0) > 0),
+        None,
+    )
+    return {
+        "ok": True,
+        "active_job_id": active_job_id,
+        "latest_ready_job_id": latest_ready_job_id,
+        "runs": runs[: max(1, min(25, int(limit)))],
+    }
+
+
+def read_generate_job_status(job_id: str, root: Optional[Path] = None) -> Optional[dict]:
+    if not is_valid_job_id(job_id):
+        return None
+    base = root or models_root()
+    job_path = base / "jobs" / f"{job_id.strip()}.json"
+    if not job_path.exists():
+        rdir = _find_render_dir_for_job(job_id, root=base)
+        if rdir is not None:
+            return _hydrate_job_from_render_dir(rdir)
+        return None
+    try:
+        data = json.loads(job_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("status") in ("queued", "running"):
+        age_sec = time.time() - float(data.get("updated_epoch") or 0.0)
+        if age_sec > GENERATE_JOB_STALE_SEC:
+            data = dict(data)
+            data["ok"] = False
+            data["status"] = "error"
+            data["stage"] = "Timed out"
+            data["active_lane_id"] = None
+            data["error"] = "GPU worker timed out or restarted — tap Generate to retry."
+    return data
+
+
+def write_generate_job_status(
+    job_id: str,
+    *,
+    status: str,
+    stage: str,
+    clean_req: dict,
+    lanes: Optional[List[dict]] = None,
+    active_lane_id: Optional[str] = None,
+    pretrained: Optional[bool] = None,
+    profiles_ready: Optional[List[str]] = None,
+    error: Optional[str] = None,
+    created_at: Optional[str] = None,
+    root: Optional[Path] = None,
+    volume: Any = None,
+) -> dict:
+    if not is_valid_job_id(job_id):
+        raise ValueError(f"Invalid job_id: {job_id!r}")
+    base = root or models_root()
+    job_path = base / "jobs" / f"{job_id.strip()}.json"
+    prev_created = None
+    prev_render_dir = ""
+    if job_path.exists():
+        try:
+            prev_obj = json.loads(job_path.read_text(encoding="utf-8"))
+            prev_created = prev_obj.get("created_at")
+            prev_render_dir = str(prev_obj.get("render_dir") or "")
+        except Exception:
+            prev_created = None
+
+    now_iso = utc_now_iso()
+    now_epoch = time.time()
+    effective_created = created_at or prev_created or now_iso
+    ready_list = profiles_ready if profiles_ready is not None else list_ready_profiles(base)
+    lanes_list = list(lanes or [])
+    sid = clean_req.get("slice_id", "psychedailies")
+    pretrained_flag = bool(pretrained) if pretrained is not None else (sid in ready_list)
+
+    render_dir_name = prev_render_dir
+    if lanes_list or render_dir_name:
+        render_dir_name, lanes_list = persist_render_bundle(
+            job_id,
+            status=status,
+            stage=stage,
+            clean_req=clean_req,
+            lanes=lanes_list,
+            created_at=effective_created,
+            updated_at=now_iso,
+            updated_epoch=now_epoch,
+            pretrained=pretrained_flag,
+            profiles_ready=ready_list,
+            error=error,
+            root=base,
+        )
+
+    payload = {
+        "ok": status != "error",
+        "async_job": True,
+        "job_id": job_id.strip(),
+        "render_dir": render_dir_name,
+        "status": status,
+        "stage": stage,
+        "active_lane_id": active_lane_id,
+        "lanes_completed": len(lanes_list),
+        "lanes_total": len(LANE_DEFS),
+        "created_at": effective_created,
+        "updated_at": now_iso,
+        "updated_epoch": now_epoch,
+        "backend": "modal",
+        "gpu": "L4",
+        "slice_id": sid,
+        "prompt": clean_req.get("prompt", ""),
+        "bpm": clean_req.get("bpm", 120),
+        "duration_sec": clean_req.get("duration_sec", 45),
+        "pretrained": pretrained_flag,
+        "profiles_ready": ready_list,
+        "lanes": lanes_list,
+        "error": error,
+    }
+    atomic_write_json(job_path, payload)
+    if volume is not None and hasattr(volume, "commit"):
+        try:
+            volume.commit()
+        except Exception:
+            pass
+    return payload
 
 
 def list_ready_profiles(root: Optional[Path] = None) -> List[str]:
@@ -1295,7 +1789,30 @@ def _compose_conditioned_prompt(clean: dict, manifest: dict) -> str:
     return f"{user_prompt}, {bpm} BPM"
 
 
-def _generate_4_lanes_gpu(clean: dict) -> dict:
+def _hf_repo_cached(base: Path, repo_id: str) -> bool:
+    snap_dir = base / "hf_cache" / "hub" / f"models--{repo_id.replace('/', '--')}" / "snapshots"
+    if not snap_dir.exists():
+        return False
+    try:
+        return any(snap_dir.iterdir())
+    except OSError:
+        return False
+
+
+def _acestep_cached(base: Path) -> bool:
+    ckpt_dir = base / "hf_cache" / "ace_step"
+    if not ckpt_dir.exists():
+        return False
+    try:
+        return any(ckpt_dir.rglob("*.safetensors"))
+    except OSError:
+        return False
+
+
+def _generate_4_lanes_gpu(
+    clean: dict,
+    progress_cb: Optional[Callable[[str, Optional[str], List[dict]], None]] = None,
+) -> dict:
     """Run 4-lane neural generation on NVIDIA L4, loading pre-trained Volume LoRAs & reference stems."""
     import soundfile as sf
     import torch
@@ -1303,6 +1820,10 @@ def _generate_4_lanes_gpu(clean: dict) -> dict:
     base = models_root()
     os.environ["HF_HOME"] = str(base / "hf_cache")
     (base / "hf_cache").mkdir(parents=True, exist_ok=True)
+
+    def _emit(stage_msg: str, active_lane: Optional[str], lanes_so_far: List[dict]) -> None:
+        if progress_cb is not None:
+            progress_cb(stage_msg, active_lane, lanes_so_far)
 
     manifest = load_manifest()
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -1320,6 +1841,7 @@ def _generate_4_lanes_gpu(clean: dict) -> dict:
     lanes_out: List[dict] = []
     with tempfile.TemporaryDirectory() as td:
         temp_dir = Path(td)
+        _emit("Preparing reference & style adapters…", "lane_1_acestep_lora", lanes_out)
         ref_wav = _resolve_reference_wav_for_request(clean, manifest, temp_dir, base)
         has_explicit_ref = bool(clean.get("reference_audio_b64") or clean.get("input_mode") == "ref_track")
 
@@ -1328,10 +1850,15 @@ def _generate_4_lanes_gpu(clean: dict) -> dict:
         from acestep.pipeline_ace_step import ACEStepPipeline
 
         if "ace_step_pipe" not in _MODEL_RAM_CACHE:
+            if not _acestep_cached(base):
+                _emit("Downloading ACE-Step weights (first run only)…", "lane_1_acestep_lora", lanes_out)
+            else:
+                _emit("Loading ACE-Step 1.5 onto L4 GPU…", "lane_1_acestep_lora", lanes_out)
             ckpt_dir = str(base / "hf_cache" / "ace_step")
             p = ACEStepPipeline(checkpoint_dir=ckpt_dir, dtype="bfloat16" if device == "cuda" else "float32")
             p.load_checkpoint(p.checkpoint_dir)
             _MODEL_RAM_CACHE["ace_step_pipe"] = p
+        _emit("Rendering Lane 1/4: ACE-Step 1.5…", "lane_1_acestep_lora", lanes_out)
         ace_pipe = _MODEL_RAM_CACHE["ace_step_pipe"]
         if not ace_lora_ready and getattr(ace_pipe, "lora_path", "none") != "none":
             try:
@@ -1370,6 +1897,7 @@ def _generate_4_lanes_gpu(clean: dict) -> dict:
             "pretrained_lora": ace_lora_ready,
             "audio_url": encode_wav_bytes_to_data_uri(ace_out_wav.read_bytes(), prefer_mp3=True),
         })
+        _emit("Rendering Lane 2/4: Stable Audio Open…", "lane_2_stable_audio_lora", lanes_out)
 
         # Lane 2: Stable Audio Open (if HF_TOKEN set & accepted) with automatic ungated AudioLDM2-Music fallback
         l2_dur = float(min(req_dur, 47))
@@ -1381,11 +1909,14 @@ def _generate_4_lanes_gpu(clean: dict) -> dict:
                 from diffusers import StableAudioPipeline
 
                 if "sao_pipe" not in _MODEL_RAM_CACHE:
+                    if not _hf_repo_cached(base, "stabilityai/stable-audio-open-1.0"):
+                        _emit("Downloading Stable Audio weights (first run only)…", "lane_2_stable_audio_lora", lanes_out)
                     _MODEL_RAM_CACHE["sao_pipe"] = StableAudioPipeline.from_pretrained(
                         "stabilityai/stable-audio-open-1.0",
                         torch_dtype=torch.float16 if device == "cuda" else torch.float32,
                         token=hf_token,
                     )
+                _emit("Rendering Lane 2/4: Stable Audio Open…", "lane_2_stable_audio_lora", lanes_out)
                 sao_pipe = _MODEL_RAM_CACHE["sao_pipe"].to(device)
                 with torch.no_grad():
                     sao_res = sao_pipe(
@@ -1408,10 +1939,13 @@ def _generate_4_lanes_gpu(clean: dict) -> dict:
             from diffusers import AudioLDM2Pipeline
 
             if "audioldm2_pipe" not in _MODEL_RAM_CACHE:
+                if not _hf_repo_cached(base, "cvssp/audioldm2-music"):
+                    _emit("Downloading AudioLDM2 weights (first run only)…", "lane_2_stable_audio_lora", lanes_out)
                 _MODEL_RAM_CACHE["audioldm2_pipe"] = AudioLDM2Pipeline.from_pretrained(
                     "cvssp/audioldm2-music",
                     torch_dtype=torch.float16 if device == "cuda" else torch.float32,
                 )
+            _emit("Rendering Lane 2/4: Stable Audio Open…", "lane_2_stable_audio_lora", lanes_out)
             aldm_pipe = _MODEL_RAM_CACHE["audioldm2_pipe"].to(device)
             aldm_dur = min(l2_dur, 30.0)
             with torch.no_grad():
@@ -1434,12 +1968,15 @@ def _generate_4_lanes_gpu(clean: dict) -> dict:
             "pretrained_lora": bool(sid != "none_base" and (pdir / "style_bank.pt").exists()),
             "audio_url": l2_audio_uri,
         })
+        _emit("Rendering Lane 3/4: HeartMuLa…", "lane_3_zero_shot_dual", lanes_out)
 
         # Lane 3: Zero-Shot Dual Reference + Text Conditioning (MusicGen-Stereo-Melody + CLAP/Reference Stem)
         l3_dur = float(min(req_dur, 30))
         from transformers import AutoProcessor, MusicgenMelodyForConditionalGeneration
 
         if "melody_pipe" not in _MODEL_RAM_CACHE:
+            if not _hf_repo_cached(base, "facebook/musicgen-stereo-melody"):
+                _emit("Downloading HeartMuLa weights (first run only)…", "lane_3_zero_shot_dual", lanes_out)
             _MODEL_RAM_CACHE["melody_pipe"] = (
                 AutoProcessor.from_pretrained("facebook/musicgen-stereo-melody"),
                 MusicgenMelodyForConditionalGeneration.from_pretrained(
@@ -1447,6 +1984,7 @@ def _generate_4_lanes_gpu(clean: dict) -> dict:
                     torch_dtype=torch.float16 if device == "cuda" else torch.float32,
                 ),
             )
+        _emit("Rendering Lane 3/4: HeartMuLa…", "lane_3_zero_shot_dual", lanes_out)
         mel_proc, mel_model = _MODEL_RAM_CACHE["melody_pipe"]
         mel_model.to(device).eval()
         if ref_wav is not None and ref_wav.exists():
@@ -1487,6 +2025,7 @@ def _generate_4_lanes_gpu(clean: dict) -> dict:
             "pretrained_lora": bool(ref_wav is not None),
             "audio_url": l3_uri,
         })
+        _emit("Rendering Lane 4/4: MusicGen-Style…", "lane_4_musicgen_style", lanes_out)
 
         # Lane 4: MusicGen-Style (+ personal pre-trained decoder LoRA adapter)
         l4_dur = float(min(req_dur, 30))
@@ -1494,6 +2033,8 @@ def _generate_4_lanes_gpu(clean: dict) -> dict:
         from transformers import MusicgenForConditionalGeneration
 
         if "musicgen_small_pipe" not in _MODEL_RAM_CACHE:
+            if not _hf_repo_cached(base, "facebook/musicgen-stereo-small"):
+                _emit("Downloading MusicGen weights (first run only)…", "lane_4_musicgen_style", lanes_out)
             _MODEL_RAM_CACHE["musicgen_small_pipe"] = {
                 "proc": AutoProcessor.from_pretrained("facebook/musicgen-stereo-small"),
                 "model": MusicgenForConditionalGeneration.from_pretrained(
@@ -1502,6 +2043,7 @@ def _generate_4_lanes_gpu(clean: dict) -> dict:
                 ),
                 "loaded_adapters": set(),
             }
+        _emit("Rendering Lane 4/4: MusicGen-Style…", "lane_4_musicgen_style", lanes_out)
         mg_entry = _MODEL_RAM_CACHE["musicgen_small_pipe"]
         mg_proc = mg_entry["proc"]
         mg_base = mg_entry["model"]
@@ -1553,19 +2095,22 @@ def _generate_4_lanes_gpu(clean: dict) -> dict:
     }
 
 
-def render_audition_local_or_gpu(request: dict, volume: Any = None) -> dict:
+def render_audition_local_or_gpu(
+    request: dict,
+    volume: Any = None,
+    progress_cb: Optional[Callable[[str, Optional[str], List[dict]], None]] = None,
+) -> dict:
     clean = sanitize_generation_request(request)
-    if volume is not None and hasattr(volume, "reload"):
-        try:
-            volume.reload()
-        except Exception:
-            pass
+    reload_volume_safe(volume, min_interval_sec=0.0)
 
     if os.environ.get("STUDIO_SYNTH_FALLBACK") == "1":
         req_dur = clean["duration_sec"]
         bpm = clean["bpm"]
-        lanes_out = []
-        for lane in LANE_DEFS:
+        ready = list_ready_profiles()
+        lanes_out: List[dict] = []
+        for idx, lane in enumerate(LANE_DEFS, start=1):
+            if progress_cb is not None:
+                progress_cb(f"Rendering Lane {idx}/{len(LANE_DEFS)}: {lane['title']}…", lane["lane_id"], lanes_out)
             clip_sec = min(req_dur, lane["max_duration_sec"])
             synth_dur = float(min(clip_sec, 6))
             exact_synth_sec = round(float(int(22050 * synth_dur)) / 22050.0, 2)
@@ -1573,22 +2118,113 @@ def render_audition_local_or_gpu(request: dict, volume: Any = None) -> dict:
                 "lane_id": lane["lane_id"],
                 "title": lane["title"],
                 "duration_sec": exact_synth_sec,
-                "pretrained_lora": clean["slice_id"] in list_ready_profiles(),
+                "pretrained_lora": clean["slice_id"] in ready,
                 "audio_url": synth_warm_chord_wav_data_uri(lane["root_hz"], bpm, seconds=synth_dur, sr=22050),
             })
-        return {
+            if progress_cb is not None and idx < len(LANE_DEFS):
+                next_lane = LANE_DEFS[idx]
+                progress_cb(
+                    f"Rendering Lane {idx + 1}/{len(LANE_DEFS)}: {next_lane['title']}…",
+                    next_lane["lane_id"],
+                    lanes_out,
+                )
+        result = {
             "ok": True,
             "backend": "modal",
             "gpu": "L4",
             "slice_id": clean["slice_id"],
             "bpm": bpm,
             "duration_sec": req_dur,
-            "pretrained": clean["slice_id"] in list_ready_profiles(),
-            "profiles_ready": list_ready_profiles(),
+            "pretrained": clean["slice_id"] in ready,
+            "profiles_ready": ready,
             "lanes": lanes_out,
         }
+    else:
+        result = _generate_4_lanes_gpu(clean, progress_cb=progress_cb)
 
-    return _generate_4_lanes_gpu(clean)
+    if progress_cb is None and result.get("lanes"):
+        sync_job_id = make_generate_job_id()
+        now_iso = utc_now_iso()
+        rdir_name, enriched_lanes = persist_render_bundle(
+            sync_job_id,
+            status="ready",
+            stage="All 4 lanes ready.",
+            clean_req=clean,
+            lanes=result["lanes"],
+            created_at=now_iso,
+            updated_at=now_iso,
+            updated_epoch=time.time(),
+            pretrained=bool(result.get("pretrained")),
+            profiles_ready=list(result.get("profiles_ready") or []),
+        )
+        result["job_id"] = sync_job_id
+        result["render_dir"] = rdir_name
+        result["lanes"] = enriched_lanes
+
+    if volume is not None and hasattr(volume, "commit"):
+        try:
+            volume.commit()
+        except Exception:
+            pass
+    return result
+
+
+def execute_generate_job(
+    job_id: str,
+    request: dict,
+    *,
+    root: Optional[Path] = None,
+    volume: Any = None,
+) -> dict:
+    """Run async 4-lane generation and commit progressive per-lane updates to `/models/jobs/<job_id>.json`."""
+    base = root or models_root()
+    reload_volume_safe(volume, min_interval_sec=0.0)
+    cleanup_old_generate_jobs(root=base)
+    clean = sanitize_generation_request(request)
+    latest_lanes: List[dict] = []
+
+    def _on_progress(stage_msg: str, active_lane: Optional[str], lanes_so_far: List[dict]) -> None:
+        latest_lanes[:] = list(lanes_so_far)
+        write_generate_job_status(
+            job_id,
+            status="running",
+            stage=stage_msg,
+            clean_req=clean,
+            lanes=latest_lanes,
+            active_lane_id=active_lane,
+            root=base,
+            volume=volume,
+        )
+
+    try:
+        _on_progress("Preparing L4 GPU pipeline…", LANE_DEFS[0]["lane_id"], [])
+        result = render_audition_local_or_gpu(clean, volume=volume, progress_cb=_on_progress)
+        return write_generate_job_status(
+            job_id,
+            status="ready",
+            stage="All 4 lanes ready.",
+            clean_req=clean,
+            lanes=result["lanes"],
+            active_lane_id=None,
+            pretrained=result["pretrained"],
+            profiles_ready=result["profiles_ready"],
+            root=base,
+            volume=volume,
+        )
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        write_generate_job_status(
+            job_id,
+            status="error",
+            stage="Generation failed.",
+            clean_req=clean,
+            lanes=latest_lanes,
+            active_lane_id=None,
+            error=err_msg,
+            root=base,
+            volume=volume,
+        )
+        raise
 
 
 def load_summary() -> dict:
@@ -1696,6 +2332,17 @@ if modal is not None:
         image=studio_image,
         gpu="L4",
         volumes={"/models": models_volume},
+        scaledown_window=120,
+        timeout=1200,
+    )
+    def run_generate_job(job_id: str, request: dict) -> dict:
+        """Async background L4 worker that writes progressive per-lane audio to `/models/jobs/<job_id>.json`."""
+        return execute_generate_job(job_id, request, volume=models_volume)
+
+    @app.function(
+        image=studio_image,
+        gpu="L4",
+        volumes={"/models": models_volume},
         scaledown_window=60,
         timeout=900,
     )
@@ -1713,7 +2360,7 @@ if modal is not None:
     def api():
         from fastapi import FastAPI, Request as FastAPIRequest
         from fastapi.middleware.cors import CORSMiddleware
-        from fastapi.responses import JSONResponse
+        from fastapi.responses import JSONResponse, Response
 
         globals()["Request"] = FastAPIRequest
 
@@ -1736,13 +2383,9 @@ if modal is not None:
                 return JSONResponse({"ok": False, "error": detail}, status_code=status)
             return None
 
-        def _fresh_status() -> dict:
-            if hasattr(models_volume, "reload"):
-                try:
-                    models_volume.reload()
-                except Exception:
-                    pass
-            return read_pretrain_status()
+        async def _fresh_status() -> dict:
+            await _reload_volume_async(models_volume, 1.5)
+            return await asyncio.to_thread(read_pretrain_status)
 
         @web_app.get("/")
         async def root():
@@ -1754,7 +2397,7 @@ if modal is not None:
             if denied is not None:
                 return denied
             try:
-                st = _fresh_status()
+                st = await _fresh_status()
                 return {
                     "ok": True,
                     "app": "personal-style-studio",
@@ -1770,7 +2413,7 @@ if modal is not None:
             if denied is not None:
                 return denied
             try:
-                return {"ok": True, "pretrain": _fresh_status()}
+                return {"ok": True, "pretrain": await _fresh_status()}
             except Exception as exc:
                 return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
 
@@ -1795,26 +2438,90 @@ if modal is not None:
                 steps_scale = 1.0
 
             try:
-                current = _fresh_status()
+                current = await _fresh_status()
                 age_sec = time.time() - float(current.get("updated_epoch") or 0.0)
                 if current.get("state") in ("queued", "running") and age_sec < 240 and not force:
                     return {"ok": True, "already_running": True, "pretrain": current}
 
-                queued = write_pretrain_status(
-                    "queued",
-                    "queued",
-                    "Starting L4 GPU pre-training across all 52 released tracks…",
-                    active_profile=slice_id or PROFILE_ORDER[0],
-                    started_at=utc_now_iso(),
-                    volume=models_volume,
+                queued = await asyncio.to_thread(
+                    lambda: write_pretrain_status(
+                        "queued",
+                        "queued",
+                        "Starting L4 GPU pre-training across all 52 released tracks…",
+                        active_profile=slice_id or PROFILE_ORDER[0],
+                        started_at=utc_now_iso(),
+                        volume=None,
+                    )
                 )
-                run_pretrain_job.spawn(slice_id=slice_id, steps_scale=steps_scale, force=force)
+                await _commit_volume_async(models_volume)
+                await _call_modal_aio(
+                    run_pretrain_job.spawn,
+                    slice_id=slice_id,
+                    steps_scale=steps_scale,
+                    force=force,
+                )
                 return {"ok": True, "spawned": True, "pretrain": queued}
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+
+        @web_app.get("/generate/status")
+        async def generate_status(req: FastAPIRequest):
+            denied = _check_auth(req)
+            if denied is not None:
+                return denied
+            job_id = str(req.query_params.get("job_id") or "").strip()
+            if not is_valid_job_id(job_id):
+                return JSONResponse({"ok": False, "error": "Invalid or missing job_id."}, status_code=400)
+            try:
+                await _reload_volume_async(models_volume, 0.8)
+                job = await asyncio.to_thread(read_generate_job_status, job_id)
+                if job is None:
+                    return JSONResponse({"ok": False, "error": "Generate job not found or expired."}, status_code=404)
+                return job
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+
+        @web_app.get("/generate/recent")
+        async def generate_recent(req: FastAPIRequest):
+            denied = _check_auth(req)
+            if denied is not None:
+                return denied
+            try:
+                limit = int(req.query_params.get("limit") or 15)
+            except (TypeError, ValueError):
+                limit = 15
+            try:
+                await _reload_volume_async(models_volume, 1.0)
+                return await asyncio.to_thread(list_recent_generate_runs, limit)
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+
+        @web_app.get("/generate/file")
+        async def generate_file(req: FastAPIRequest):
+            denied = _check_auth(req)
+            if denied is not None:
+                return denied
+            job_id = str(req.query_params.get("job_id") or "").strip()
+            file_name = str(req.query_params.get("file") or "").strip()
+            if not is_valid_job_id(job_id) or not RENDER_FILE_RE.match(file_name):
+                return JSONResponse({"ok": False, "error": "Invalid job_id or file parameter."}, status_code=400)
+            try:
+                await _reload_volume_async(models_volume, 1.0)
+                found = await asyncio.to_thread(read_render_file_bytes, job_id, file_name)
+                if found is None:
+                    return JSONResponse({"ok": False, "error": "Render file not found."}, status_code=404)
+                raw_bytes, media_type, safe_name = found
+                return Response(
+                    content=raw_bytes,
+                    media_type=media_type,
+                    headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+                )
             except Exception as exc:
                 return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
 
         @web_app.post("/")
         @web_app.post("/generate")
+        @web_app.post("/generate/async")
         async def generate(req: FastAPIRequest):
             denied = _check_auth(req)
             if denied is not None:
@@ -1827,8 +2534,29 @@ if modal is not None:
             if not isinstance(body, dict):
                 body = {}
             clean = sanitize_generation_request(body)
+            want_async = req.url.path.rstrip("/").endswith("/generate/async") or bool(body.get("async_job"))
             try:
-                result = await render_audition.remote.aio(clean)
+                if want_async:
+                    job_id = make_generate_job_id()
+
+                    def _init_job() -> dict:
+                        cleanup_old_generate_jobs()
+                        return write_generate_job_status(
+                            job_id,
+                            status="queued",
+                            stage="Waking L4 GPU…",
+                            clean_req=clean,
+                            lanes=[],
+                            active_lane_id=LANE_DEFS[0]["lane_id"],
+                            volume=None,
+                        )
+
+                    queued_job = await asyncio.to_thread(_init_job)
+                    await _commit_volume_async(models_volume)
+                    await _call_modal_aio(run_generate_job.spawn, job_id=job_id, request=clean)
+                    return queued_job
+
+                result = await _call_modal_aio(render_audition.remote, clean)
                 return result
             except Exception as exc:
                 return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)

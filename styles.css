@@ -952,8 +952,14 @@ select:focus-visible {
   font-size: 12px;
 }
 
-.tonal-btn:hover {
+.tonal-btn:hover:not(:disabled) {
   background: var(--md-sys-color-surface-container-highest);
+}
+
+.tonal-btn:disabled,
+.primary-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
 }
 
 .tonal-btn.active {
@@ -1003,7 +1009,8 @@ html:not([data-theme-mode='light']):not([data-theme-mode='dark']) #theme-toggle-
 }
 
 @media (max-width: 840px), (pointer: coarse) {
-  .icon-circle-btn {
+  .icon-circle-btn,
+  .play-circle-btn {
     width: 44px;
     height: 44px;
     min-width: 44px;
@@ -1015,6 +1022,135 @@ html:not([data-theme-mode='light']):not([data-theme-mode='dark']) #theme-toggle-
 .audition-stage {
   display: flex;
   flex-direction: column;
+  gap: 12px;
+}
+
+.stage-header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.stage-heading-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.stage-status-note {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.stage-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stage-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.recent-dropdown-anchor {
+  position: relative;
+}
+
+.recent-runs-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: min(320px, calc(100vw - 32px));
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 16px;
+  background: var(--md-sys-color-surface-container-lowest);
+  box-shadow: 0 12px 32px color-mix(in srgb, var(--md-sys-color-on-background) 18%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 55;
+}
+
+[data-theme='dark'] .recent-runs-menu {
+  background: var(--md-sys-color-surface-container-high);
+  box-shadow: 0 14px 36px color-mix(in srgb, var(--md-sys-color-background) 74%, transparent);
+}
+
+.recent-run-item {
+  appearance: none;
+  border: 0;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--font-family-body);
+}
+
+.recent-run-item:hover {
+  background: var(--md-sys-color-surface-container);
+}
+
+[data-theme='dark'] .recent-run-item:hover {
+  background: var(--md-sys-color-surface-container-highest);
+}
+
+.recent-run-item.is-current {
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.recent-run-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.recent-run-slice {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-run-meta {
+  font-size: 11px;
+  color: var(--md-sys-color-on-surface-variant);
+  flex-shrink: 0;
+}
+
+.recent-run-item.is-current .recent-run-meta,
+.recent-run-item.is-current .recent-run-prompt {
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.recent-run-prompt {
+  font-size: 12px;
+  color: var(--md-sys-color-on-surface-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  width: 100%;
 }
 
 .lanes-grid {
@@ -1050,15 +1186,17 @@ html:not([data-theme-mode='light']):not([data-theme-mode='dark']) #theme-toggle-
 .lane-player {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   padding: 14px 16px;
   border-radius: 14px;
   background: var(--md-sys-color-surface-container);
 }
 
 .play-circle-btn {
-  width: 36px;
-  height: 36px;
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
   border: 0;
   border-radius: 50%;
   display: inline-flex;
@@ -1081,19 +1219,57 @@ html:not([data-theme-mode='light']):not([data-theme-mode='dark']) #theme-toggle-
   opacity: 0.72;
 }
 
+.lane-download-btn {
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+}
+
+@media (hover: hover) {
+  .lane-download-btn:hover:not(:disabled) {
+    background: var(--md-sys-color-surface-container-highest);
+  }
+}
+
+.lane-download-btn:disabled {
+  cursor: default;
+  opacity: 0.44;
+}
+
+@media (max-width: 840px), (pointer: coarse) {
+  .icon-circle-btn,
+  .play-circle-btn {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
 .lane-waveform {
   position: relative;
   flex: 1;
   height: 36px;
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
   touch-action: none;
 }
 
 .lane-waveform.is-scrubbable {
   cursor: pointer;
+}
+
+.lane-flat-line {
+  width: 100%;
+  height: 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--md-sys-color-on-surface-variant) 28%, transparent);
+  pointer-events: none;
+}
+
+.lane-player.is-active-lane .lane-flat-line {
+  background: color-mix(in srgb, var(--md-sys-color-primary) 54%, transparent);
 }
 
 .lane-wf-bar {
@@ -1105,11 +1281,11 @@ html:not([data-theme-mode='light']):not([data-theme-mode='dark']) #theme-toggle-
   pointer-events: none;
 }
 
-.lane-player.is-queued .lane-wf-bar {
+.lane-player.is-ready .lane-wf-bar {
   background: color-mix(in srgb, var(--md-sys-color-primary) 42%, transparent);
 }
 
-.lane-player.is-queued .lane-wf-bar.is-played {
+.lane-player.is-ready .lane-wf-bar.is-played {
   background: var(--md-sys-color-primary);
 }
 
@@ -1120,7 +1296,8 @@ html:not([data-theme-mode='light']):not([data-theme-mode='dark']) #theme-toggle-
   flex-shrink: 0;
 }
 
-.lane-player.is-queued .lane-time {
+.lane-player.is-ready .lane-time,
+.lane-player.is-active-lane .lane-time {
   color: var(--md-sys-color-primary);
   font-weight: 600;
 }
@@ -1164,6 +1341,29 @@ html:not([data-theme-mode='light']):not([data-theme-mode='dark']) #theme-toggle-
   .panel-card,
   .lane-card {
     padding: 16px;
+  }
+
+  .lane-player {
+    padding: 12px;
+    gap: 8px;
+  }
+
+  .lane-waveform {
+    gap: 1.5px;
+  }
+
+  .lane-download-btn:disabled {
+    display: none;
+  }
+
+  .recent-dropdown-anchor {
+    position: static;
+  }
+
+  .recent-runs-menu {
+    left: 0;
+    right: 0;
+    width: auto;
   }
 }
 

@@ -1,6 +1,7 @@
 (function () {
   const LS_ENDPOINT_KEY = 'studio_modal_endpoint';
   const LS_PASSKEY_KEY = 'studio_modal_passkey';
+  const LS_ACTIVE_JOB_KEY = 'studio_active_job_id';
 
   const state = {
     manifest: null,
@@ -12,6 +13,19 @@
     modalAuthError: false,
     pendingGenerateAfterSave: false,
     generating: false,
+    generateStartedAt: 0,
+    generateTimerId: 0,
+    generateRunToken: 0,
+    generateJobId: null,
+    generateJobStage: '',
+    generateActiveLaneId: null,
+    generateLanesCompleted: 0,
+    generateAutoPlayed: false,
+    currentRunCreatedAt: '',
+    currentRunSliceId: '',
+    stageNoteText: '',
+    recentRuns: [],
+    recentMenuOpen: false,
     laneResults: {},
     playingLaneId: null,
     inputMode: 'prompt_only', // 'prompt_only' | 'ref_track'
@@ -65,25 +79,44 @@
     return { ok: true, normalized: parsed.toString().replace(/\/+$/, '') };
   }
 
+  const KNOWN_ROUTE_PATHS = new Set([
+    '/generate',
+    '/generate/async',
+    '/generate/status',
+    '/generate/recent',
+    '/generate/file',
+    '/health',
+    '/pretrain',
+    '/pretrain/status',
+  ]);
+
   function buildEndpointRouteUrl(baseEndpoint, routePath) {
     const parsed = new URL(baseEndpoint);
     let cleanPath = parsed.pathname.replace(/\/+$/, '');
-    if (cleanPath === '/generate' || cleanPath === '/health' || cleanPath === '/pretrain' || cleanPath === '/pretrain/status') {
+    if (KNOWN_ROUTE_PATHS.has(cleanPath)) {
       cleanPath = '';
     }
     parsed.pathname = (cleanPath ? cleanPath : '') + routePath;
+    parsed.search = '';
     return parsed.toString();
   }
 
   function buildGenerateUrl(baseEndpoint) {
     const parsed = new URL(baseEndpoint);
     const cleanPath = parsed.pathname.replace(/\/+$/, '');
-    if (!cleanPath || cleanPath === '/health' || cleanPath === '/pretrain' || cleanPath === '/pretrain/status') {
+    if (!cleanPath || KNOWN_ROUTE_PATHS.has(cleanPath)) {
       parsed.pathname = '/generate';
     } else {
       parsed.pathname = cleanPath;
     }
+    parsed.search = '';
     return parsed.toString();
+  }
+
+  function buildGenerateStatusUrl(baseEndpoint, jobId) {
+    const url = new URL(buildEndpointRouteUrl(baseEndpoint, '/generate/status'));
+    url.searchParams.set('job_id', jobId);
+    return url.toString();
   }
 
   function fmtSec(sec) {
@@ -101,11 +134,62 @@
       .replace(/"/g, '&quot;');
   }
 
-  function formatGeneratingElapsedLabel(prefixColdStart) {
-    const sec = state.generateStartedAt
+  const SHORT_LANE_NAMES = {
+    lane_1_acestep_lora: 'ACE-Step',
+    lane_2_stable_audio_lora: 'Stable Audio',
+    lane_3_zero_shot_dual: 'HeartMuLa',
+    lane_4_musicgen_style: 'MusicGen',
+  };
+
+  const LANE_DOWNLOAD_SLUGS = {
+    lane_1_acestep_lora: '01_ace_step',
+    lane_2_stable_audio_lora: '02_stable_audio',
+    lane_3_zero_shot_dual: '03_heartmula',
+    lane_4_musicgen_style: '04_musicgen_style',
+  };
+
+  function getGenerateElapsedSec() {
+    return state.generateStartedAt
       ? Math.max(0, Math.floor((Date.now() - state.generateStartedAt) / 1000))
       : 0;
-    if (sec >= 6 && prefixColdStart) {
+  }
+
+  function formatPendingLaneTimeLabel(laneId) {
+    const sec = getGenerateElapsedSec();
+    const stage = String(state.generateJobStage || '');
+    if (!state.generateActiveLaneId || /waking/i.test(stage)) {
+      return '—';
+    }
+    if (state.generateActiveLaneId === laneId) {
+      if (/download/i.test(stage)) {
+        return 'Downloading · ' + sec + 's…';
+      }
+      return 'Rendering · ' + sec + 's…';
+    }
+    return '—';
+  }
+
+  function formatGeneratingElapsedLabel(prefixColdStart) {
+    const sec = getGenerateElapsedSec();
+    const done = state.generateLanesCompleted || 0;
+    let stage = String(state.generateJobStage || '').trim();
+    if (stage) {
+      if (/waking/i.test(stage) && sec > 10) {
+        stage = 'Rendering on L4 GPU';
+      }
+      if (state.blindShuffle) {
+        stage = stage
+          .replace(/ACE-Step(?: 1\.5)?|Stable Audio(?: Open)?|AudioLDM2|HeartMuLa|MusicGen(?:-Style)?/gi, 'model')
+          .replace(/\s{2,}/g, ' ');
+      }
+      const cleanStage = stage.replace(/[.…]+$/, '');
+      const prefix = done > 0 ? done + '/4 · ' : '';
+      return prefix + cleanStage + ' · ' + sec + 's…';
+    }
+    if (sec > 8 && prefixColdStart) {
+      return 'Rendering on L4 · ' + sec + 's…';
+    }
+    if (sec >= 3 && prefixColdStart) {
       return 'Waking GPU · ' + sec + 's…';
     }
     return 'Generating · ' + sec + 's…';
@@ -161,16 +245,27 @@
     const doneCount = st && Array.isArray(st.profiles_completed) ? st.profiles_completed.length : 0;
     const totalCount = st && st.profiles_total ? st.profiles_total : 5;
 
-    badge.classList.toggle('is-queued', state.generating || pretraining);
-    badge.classList.toggle('is-error', !state.generating && Boolean(state.modalErrorText));
-    badge.classList.toggle('is-active', !state.generating && !pretraining && !state.modalErrorText && ready);
+    const popEl = document.getElementById('modalPopover');
+    const popoverOpen = Boolean(popEl && !popEl.hidden);
+    const showError =
+      !state.generating &&
+      Boolean(state.modalErrorText) &&
+      (!pretraining || state.modalAuthError || popoverOpen);
+
+    badge.classList.toggle('is-queued', state.generating || (pretraining && !showError));
+    badge.classList.toggle('is-error', showError);
+    badge.classList.toggle('is-active', !state.generating && !pretraining && !showError && ready);
 
     if (state.generating) {
-      const sec = state.generateStartedAt
-        ? Math.max(0, Math.floor((Date.now() - state.generateStartedAt) / 1000))
-        : 0;
-      text.textContent = sec >= 6 ? 'Modal · Waking GPU ' + sec + 's' : 'Modal · Generating ' + sec + 's';
-    } else if (state.modalErrorText) {
+      const sec = getGenerateElapsedSec();
+      if (state.generateLanesCompleted > 0) {
+        text.textContent = 'Modal · ' + state.generateLanesCompleted + '/4 ready · ' + sec + 's';
+      } else if (sec > 8) {
+        text.textContent = 'Modal · Rendering on L4 · ' + sec + 's';
+      } else {
+        text.textContent = sec >= 3 ? 'Modal · Waking GPU ' + sec + 's' : 'Modal · Generating ' + sec + 's';
+      }
+    } else if (showError) {
       text.textContent = state.modalAuthError ? 'Modal · Check key' : 'Modal · Error';
     } else if (pretraining) {
       text.textContent = 'Modal · Pre-training ' + doneCount + '/' + totalCount;
@@ -239,6 +334,222 @@
     '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
   const INFO_ICON_SVG =
     '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>';
+  const DOWNLOAD_ICON_SVG =
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>';
+
+  const CRC32_TABLE = (function () {
+    const tbl = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) {
+        c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      tbl[i] = c >>> 0;
+    }
+    return tbl;
+  })();
+
+  function crc32Bytes(bytes) {
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) {
+      crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  function buildStoreZipBlob(entries) {
+    const enc = new TextEncoder();
+    const now = new Date();
+    const dosTime = ((now.getHours() & 31) << 11) | ((now.getMinutes() & 63) << 5) | ((now.getSeconds() >> 1) & 31);
+    const dosDate = (((Math.max(1980, now.getFullYear()) - 1980) & 127) << 9) | (((now.getMonth() + 1) & 15) << 5) | (now.getDate() & 31);
+    const localParts = [];
+    const centralParts = [];
+    let offset = 0;
+
+    entries.forEach((entry) => {
+      const nameBytes = enc.encode(entry.name);
+      const dataBytes = entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes);
+      const crc = crc32Bytes(dataBytes);
+      const size = dataBytes.length;
+
+      const lh = new ArrayBuffer(30 + nameBytes.length);
+      const lv = new DataView(lh);
+      lv.setUint32(0, 0x04034b50, true);
+      lv.setUint16(4, 20, true);
+      lv.setUint16(6, 0x0800, true);
+      lv.setUint16(8, 0, true);
+      lv.setUint16(10, dosTime, true);
+      lv.setUint16(12, dosDate, true);
+      lv.setUint32(14, crc, true);
+      lv.setUint32(18, size, true);
+      lv.setUint32(22, size, true);
+      lv.setUint16(26, nameBytes.length, true);
+      lv.setUint16(28, 0, true);
+      new Uint8Array(lh, 30).set(nameBytes);
+
+      const ch = new ArrayBuffer(46 + nameBytes.length);
+      const cv = new DataView(ch);
+      cv.setUint32(0, 0x02014b50, true);
+      cv.setUint16(4, 20, true);
+      cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0x0800, true);
+      cv.setUint16(10, 0, true);
+      cv.setUint16(12, dosTime, true);
+      cv.setUint16(14, dosDate, true);
+      cv.setUint32(16, crc, true);
+      cv.setUint32(20, size, true);
+      cv.setUint32(24, size, true);
+      cv.setUint16(28, nameBytes.length, true);
+      cv.setUint16(30, 0, true);
+      cv.setUint16(32, 0, true);
+      cv.setUint16(34, 0, true);
+      cv.setUint16(36, 0, true);
+      cv.setUint32(38, 0, true);
+      cv.setUint32(42, offset, true);
+      new Uint8Array(ch, 46).set(nameBytes);
+
+      localParts.push(new Uint8Array(lh), dataBytes);
+      centralParts.push(new Uint8Array(ch));
+      offset += 30 + nameBytes.length + size;
+    });
+
+    let cdSize = 0;
+    centralParts.forEach((p) => {
+      cdSize += p.length;
+    });
+    const eocd = new ArrayBuffer(22);
+    const ev = new DataView(eocd);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(4, 0, true);
+    ev.setUint16(6, 0, true);
+    ev.setUint16(8, entries.length, true);
+    ev.setUint16(10, entries.length, true);
+    ev.setUint32(12, cdSize, true);
+    ev.setUint32(16, offset, true);
+    ev.setUint16(20, 0, true);
+
+    return new Blob(localParts.concat(centralParts, [new Uint8Array(eocd)]), { type: 'application/zip' });
+  }
+
+  function compactRunTimestamp(isoOrEmpty) {
+    const digits = String(isoOrEmpty || '').replace(/[^0-9]/g, '');
+    if (digits.length >= 14) {
+      return digits.slice(0, 8) + '_' + digits.slice(8, 14);
+    }
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return (
+      d.getFullYear() +
+      pad(d.getMonth() + 1) +
+      pad(d.getDate()) +
+      '_' +
+      pad(d.getHours()) +
+      pad(d.getMinutes()) +
+      pad(d.getSeconds())
+    );
+  }
+
+  function cleanFileSlug(raw, fallback) {
+    const s = String(raw || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    return s || fallback || 'studio';
+  }
+
+  function dataUriToBytesAndExt(audioUrl) {
+    if (typeof audioUrl !== 'string' || !audioUrl.startsWith('data:')) return null;
+    const comma = audioUrl.indexOf(',');
+    if (comma === -1) return null;
+    const header = audioUrl.slice(5, comma).toLowerCase();
+    const b64 = audioUrl.slice(comma + 1);
+    let bin;
+    try {
+      bin = atob(b64);
+    } catch (_) {
+      return null;
+    }
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    const isWav = header.includes('wav');
+    return {
+      bytes: bytes,
+      ext: isWav ? '.wav' : '.mp3',
+      mime: isWav ? 'audio/wav' : 'audio/mpeg',
+    };
+  }
+
+  function triggerBlobDownload(blob, fileName) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      if (a.parentNode) a.parentNode.removeChild(a);
+      URL.revokeObjectURL(url);
+    }, 2000);
+  }
+
+  function downloadSingleLane(laneId, displayPos) {
+    const rendered = state.laneResults[laneId];
+    if (!rendered || !rendered.audio_url) return;
+    const decoded = dataUriToBytesAndExt(rendered.audio_url);
+    if (!decoded) return;
+    const sliceSlug = cleanFileSlug(state.currentRunSliceId || state.activeSliceId, 'studio');
+    const ts = compactRunTimestamp(state.currentRunCreatedAt);
+    const modelSlug = state.blindShuffle
+      ? 'track_' + String.fromCharCode(97 + (displayPos || 0))
+      : LANE_DOWNLOAD_SLUGS[laneId] || cleanFileSlug(laneId, 'lane');
+    const fname = sliceSlug + '_' + modelSlug + '_' + ts + decoded.ext;
+    triggerBlobDownload(new Blob([decoded.bytes], { type: decoded.mime }), fname);
+  }
+
+  function downloadAllLanesZip() {
+    if (!state.manifest || !Array.isArray(state.manifest.lanes)) return;
+    const sliceSlug = cleanFileSlug(state.currentRunSliceId || state.activeSliceId, 'studio');
+    const ts = compactRunTimestamp(state.currentRunCreatedAt);
+    const entries = [];
+
+    state.laneOrder.forEach((laneIdx, displayPos) => {
+      const laneDef = state.manifest.lanes[laneIdx];
+      if (!laneDef) return;
+      const rendered = state.laneResults[laneDef.lane_id];
+      if (!rendered || !rendered.audio_url) return;
+      const decoded = dataUriToBytesAndExt(rendered.audio_url);
+      if (!decoded) return;
+      const modelSlug = state.blindShuffle
+        ? '0' + (displayPos + 1) + '_track_' + String.fromCharCode(97 + displayPos)
+        : LANE_DOWNLOAD_SLUGS[laneDef.lane_id] || cleanFileSlug(laneDef.lane_id, 'lane');
+      entries.push({
+        name: sliceSlug + '_' + modelSlug + decoded.ext,
+        bytes: decoded.bytes,
+      });
+    });
+
+    if (!entries.length) return;
+    const metaInfo = {
+      slice_id: state.currentRunSliceId || state.activeSliceId,
+      job_id: state.generateJobId || null,
+      created_at: state.currentRunCreatedAt || new Date().toISOString(),
+      bpm: Number((document.getElementById('bpmInput') || {}).value || 128),
+      prompt: String((document.getElementById('promptInput') || {}).value || '').trim(),
+      blind_shuffle: state.blindShuffle,
+      files: entries.map((e) => e.name),
+    };
+    entries.push({
+      name: 'audition_info.json',
+      bytes: new TextEncoder().encode(JSON.stringify(metaInfo, null, 2) + '\n'),
+    });
+
+    const zipBlob = buildStoreZipBlob(entries);
+    triggerBlobDownload(zipBlob, sliceSlug + '_audition_' + ts + '.zip');
+  }
 
   const EXTRA_CORE_TRACK_META = {
     sketches_2026_1: { title: 'Arcadian Sunrise', duration_label: '4:39' },
@@ -1310,17 +1621,273 @@
     });
   }
 
-  function buildWaveformBars(seedIdx) {
-    let seed = (seedIdx + 1) * 97 + state.activeSliceId.length * 13;
-    const bars = [];
-    for (let i = 0; i < 32; i++) {
-      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
-      const wave = Math.sin((i / 31) * Math.PI);
-      const jitter = 0.35 + ((seed % 100) / 100) * 0.65;
-      const h = Math.round(18 + wave * jitter * 72);
-      bars.push('<span class="lane-wf-bar" style="height:' + h + '%"></span>');
+  function extractWavPcmPeaks(bytes, count) {
+    const nBars = count || 56;
+    if (!bytes || bytes.length < 44) return null;
+    if (
+      bytes[0] !== 0x52 ||
+      bytes[1] !== 0x49 ||
+      bytes[2] !== 0x46 ||
+      bytes[3] !== 0x46 ||
+      bytes[8] !== 0x57 ||
+      bytes[9] !== 0x41 ||
+      bytes[10] !== 0x56 ||
+      bytes[11] !== 0x45
+    ) {
+      return null;
     }
-    return bars.join('');
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = 12;
+    let channels = 1;
+    let sampleRate = 22050;
+    let bitsPerSample = 16;
+    let dataStart = 0;
+    let dataBytes = 0;
+
+    while (offset + 8 <= bytes.length) {
+      const id = String.fromCharCode(
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3]
+      );
+      const sz = view.getUint32(offset + 4, true);
+      if (id === 'fmt ' && offset + 24 <= bytes.length) {
+        channels = Math.max(1, view.getUint16(offset + 10, true));
+        sampleRate = Math.max(1, view.getUint32(offset + 12, true));
+        bitsPerSample = view.getUint16(offset + 22, true);
+      } else if (id === 'data') {
+        dataStart = offset + 8;
+        dataBytes = Math.min(sz, bytes.length - dataStart);
+        break;
+      }
+      offset += 8 + sz + (sz % 2);
+    }
+
+    if (!dataStart || dataBytes < 4 || bitsPerSample !== 16) return null;
+    const frameBytes = channels * 2;
+    const totalFrames = Math.floor(dataBytes / frameBytes);
+    if (totalFrames < 1) return null;
+
+    const blockFrames = Math.max(1, Math.floor(totalFrames / nBars));
+    const raw = [];
+    let maxRms = 0.001;
+    for (let b = 0; b < nBars; b++) {
+      const fStart = b * blockFrames;
+      const fEnd = Math.min(totalFrames, fStart + blockFrames);
+      const stride = Math.max(1, Math.floor((fEnd - fStart) / 256));
+      let sumSq = 0;
+      let n = 0;
+      for (let f = fStart; f < fEnd; f += stride) {
+        const pos = dataStart + f * frameBytes;
+        if (pos + frameBytes > bytes.length) break;
+        let sample = view.getInt16(pos, true) / 32768;
+        if (channels > 1 && pos + 4 <= bytes.length) {
+          sample = 0.5 * (sample + view.getInt16(pos + 2, true) / 32768);
+        }
+        sumSq += sample * sample;
+        n++;
+      }
+      const rms = n > 0 ? Math.sqrt(sumSq / n) : 0;
+      raw.push(rms);
+      if (rms > maxRms) maxRms = rms;
+    }
+    return {
+      peaks: raw.map((v) => Math.max(12, Math.min(100, Math.round((v / maxRms) * 96)))),
+      durationSec: totalFrames / sampleRate,
+    };
+  }
+
+  function decodeGeneratedAudioPeaksAndDuration(item) {
+    if (!item || !item.audio_url) return Promise.resolve();
+    const decodedBytes = dataUriToBytesAndExt(item.audio_url);
+    if (decodedBytes && decodedBytes.ext === '.wav') {
+      const wavAnalysis = extractWavPcmPeaks(decodedBytes.bytes, 56);
+      if (wavAnalysis) {
+        item.peaks = wavAnalysis.peaks;
+        if (wavAnalysis.durationSec > 0) {
+          item.actual_duration_sec = wavAnalysis.durationSec;
+        }
+        return Promise.resolve();
+      }
+    }
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx || !decodedBytes) {
+      return probeExactAudioDurationSec(item.audio_url).then((sec) => {
+        if (sec > 0) item.actual_duration_sec = sec;
+      });
+    }
+
+    let ctx = null;
+    try {
+      ctx = new AudioCtx();
+    } catch (_) {
+      ctx = null;
+    }
+    if (!ctx) {
+      return probeExactAudioDurationSec(item.audio_url).then((sec) => {
+        if (sec > 0) item.actual_duration_sec = sec;
+      });
+    }
+
+    const arrayCopy = decodedBytes.bytes.buffer.slice(
+      decodedBytes.bytes.byteOffset,
+      decodedBytes.bytes.byteOffset + decodedBytes.bytes.byteLength
+    );
+    return ctx
+      .decodeAudioData(arrayCopy)
+      .then((audioBuf) => {
+        item.peaks = computePeaksFromBuffer(audioBuf, 56);
+        if (Number.isFinite(audioBuf.duration) && audioBuf.duration > 0) {
+          item.actual_duration_sec = audioBuf.duration;
+        }
+      })
+      .catch(() =>
+        probeExactAudioDurationSec(item.audio_url).then((sec) => {
+          if (sec > 0) item.actual_duration_sec = sec;
+        })
+      )
+      .finally(() => {
+        if (ctx && typeof ctx.close === 'function') {
+          ctx.close().catch(() => {});
+        }
+      });
+  }
+
+  function buildLaneWaveformMarkup(rendered) {
+    if (!rendered || !rendered.audio_url || !Array.isArray(rendered.peaks) || !rendered.peaks.length) {
+      return '<span class="lane-flat-line"></span>';
+    }
+    return rendered.peaks
+      .map((p) => {
+        const h = clamp(Math.round(Number(p) || 12), 10, 100);
+        return '<span class="lane-wf-bar" style="height:' + h + '%"></span>';
+      })
+      .join('');
+  }
+
+  function getReadyLanesCount() {
+    return Object.keys(state.laneResults).filter(
+      (k) => state.laneResults[k] && state.laneResults[k].audio_url
+    ).length;
+  }
+
+  function resolveSliceDisplayName(sliceId) {
+    if (!sliceId || sliceId === 'none_base') return 'Base models';
+    const custom = state.customStyleRefs.find((x) => x.id === sliceId);
+    if (custom) return custom.title;
+    const sl =
+      state.manifest &&
+      Array.isArray(state.manifest.lora_slices) &&
+      state.manifest.lora_slices.find((s) => s.id === sliceId);
+    return sl ? sl.name : sliceId.replace(/_/g, ' ');
+  }
+
+  function formatShortRunTime(isoStr) {
+    if (!isoStr) return '';
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function updateStageToolbar() {
+    const dlAllBtn = document.getElementById('downloadAllBtn');
+    const noteEl = document.getElementById('stageStatusNote');
+    const recentAnchor = document.getElementById('recentDropdownAnchor');
+    const recentLabel = document.getElementById('recentRunsLabel');
+    const readyCount = getReadyLanesCount();
+
+    if (dlAllBtn) {
+      dlAllBtn.disabled = readyCount === 0;
+    }
+    if (noteEl) {
+      if (state.stageNoteText && !state.generating) {
+        noteEl.textContent = state.stageNoteText;
+        noteEl.hidden = false;
+      } else {
+        noteEl.textContent = '';
+        noteEl.hidden = true;
+      }
+    }
+    if (recentAnchor) {
+      const hasRuns = isModalReady() && Array.isArray(state.recentRuns) && state.recentRuns.length > 0;
+      recentAnchor.hidden = !hasRuns;
+      if (recentLabel && hasRuns) {
+        recentLabel.textContent = 'Recent (' + state.recentRuns.length + ')';
+      }
+    }
+  }
+
+  function closeRecentMenu() {
+    const menu = document.getElementById('recentRunsMenu');
+    const btn = document.getElementById('recentRunsBtn');
+    state.recentMenuOpen = false;
+    if (menu) menu.hidden = true;
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function renderRecentRunsMenu() {
+    const menu = document.getElementById('recentRunsMenu');
+    if (!menu) return;
+    if (!Array.isArray(state.recentRuns) || state.recentRuns.length === 0) {
+      menu.innerHTML = '';
+      updateStageToolbar();
+      return;
+    }
+    menu.innerHTML = state.recentRuns
+      .map((run) => {
+        const isCurrent = Boolean(state.generateJobId && run.job_id === state.generateJobId);
+        const sliceTitle = resolveSliceDisplayName(run.slice_id);
+        const timeStr = formatShortRunTime(run.created_at || run.updated_at);
+        const isLive = run.status === 'queued' || run.status === 'running';
+        const statusBit = isLive
+          ? 'Live ' + (run.lanes_completed || 0) + '/4'
+          : (run.lanes_completed || 0) + '/4';
+        const metaStr = (timeStr ? timeStr + ' · ' : '') + statusBit;
+        const promptPreview = run.prompt || (run.bpm ? run.bpm + ' BPM' : 'Instrumental audition');
+        return (
+          '<button type="button" role="menuitem" class="recent-run-item' +
+          (isCurrent ? ' is-current' : '') +
+          '" data-recent-job="' +
+          escapeHtml(run.job_id) +
+          '">' +
+          '<span class="recent-run-top">' +
+          '<span class="recent-run-slice">' +
+          escapeHtml(sliceTitle) +
+          '</span>' +
+          '<span class="recent-run-meta num-readout">' +
+          escapeHtml(metaStr) +
+          '</span>' +
+          '</span>' +
+          '<span class="recent-run-prompt">' +
+          escapeHtml(promptPreview) +
+          '</span>' +
+          '</button>'
+        );
+      })
+      .join('');
+
+    menu.querySelectorAll('[data-recent-job]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const jid = btn.getAttribute('data-recent-job');
+        closeRecentMenu();
+        if (jid) {
+          loadModalRunByJobId(jid, { resumeIfRunning: true, userSelected: true });
+        }
+      });
+    });
+    updateStageToolbar();
+  }
+
+  function openRecentMenu() {
+    const menu = document.getElementById('recentRunsMenu');
+    const btn = document.getElementById('recentRunsBtn');
+    if (!menu || !btn || !state.recentRuns.length) return;
+    renderRecentRunsMenu();
+    state.recentMenuOpen = true;
+    menu.hidden = false;
+    btn.setAttribute('aria-expanded', 'true');
   }
 
   function renderStage() {
@@ -1344,13 +1911,19 @@
         const actualSec = hasAudio
           ? Number(rendered.actual_duration_sec || parseWavDataUriDurationSec(rendered.audio_url) || 0)
           : 0;
-        const timeLabel = state.generating
-          ? formatGeneratingElapsedLabel(true)
-          : hasAudio
-            ? actualSec > 0
-              ? fmtSec(actualSec)
-              : '…'
+        const timeLabel = hasAudio
+          ? actualSec > 0
+            ? fmtSec(actualSec)
+            : '…'
+          : state.generating
+            ? formatPendingLaneTimeLabel(lane.lane_id)
             : '—';
+        const isThisLaneActive = Boolean(
+          state.generating &&
+            !hasAudio &&
+            state.generateActiveLaneId === lane.lane_id &&
+            !/waking/i.test(String(state.generateJobStage || ''))
+        );
         const iconSvg = isPlaying ? PAUSE_ICON_SVG : PLAY_ICON_SVG;
 
         return (
@@ -1362,7 +1935,8 @@
           (role ? '<p class="lane-role">' + escapeHtml(role) + '</p>' : '') +
           '</div>' +
           '<div class="lane-player' +
-          (state.generating || hasAudio ? ' is-queued' : '') +
+          (hasAudio ? ' is-ready' : '') +
+          (isThisLaneActive ? ' is-active-lane' : '') +
           '">' +
           '<button type="button" class="play-circle-btn' +
           (hasAudio ? ' is-ready' : '') +
@@ -1371,7 +1945,7 @@
           '" data-lane-label="' +
           escapeHtml(title) +
           '"' +
-          (hasAudio && !state.generating ? '' : ' disabled') +
+          (hasAudio ? '' : ' disabled') +
           ' aria-label="' +
           (isPlaying ? 'Pause ' : 'Play ') +
           escapeHtml(title) +
@@ -1380,18 +1954,31 @@
           '">' +
           iconSvg +
           '</button>' +
+          '<button type="button" class="icon-circle-btn lane-download-btn" data-lane-download="' +
+          escapeHtml(lane.lane_id) +
+          '" data-lane-pos="' +
+          String(displayPos) +
+          '"' +
+          (hasAudio ? '' : ' disabled') +
+          ' aria-label="Download ' +
+          escapeHtml(title) +
+          ' audio" title="Download ' +
+          escapeHtml(title) +
+          '">' +
+          DOWNLOAD_ICON_SVG +
+          '</button>' +
           '<div class="lane-waveform' +
-          (hasAudio && !state.generating ? ' is-scrubbable' : '') +
+          (hasAudio ? ' is-scrubbable' : '') +
           '" data-lane-scrub="' +
           escapeHtml(lane.lane_id) +
           '"' +
-          (hasAudio && !state.generating
+          (hasAudio
             ? ' role="slider" tabindex="0" aria-label="' +
               escapeHtml(title) +
               ' playhead" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"'
             : ' aria-hidden="true"') +
           '>' +
-          buildWaveformBars(laneIdx) +
+          buildLaneWaveformMarkup(rendered) +
           '<span class="playhead-cursor" data-lane-cursor="' +
           escapeHtml(lane.lane_id) +
           '" hidden aria-hidden="true"></span>' +
@@ -1436,10 +2023,20 @@
       });
     });
 
+    grid.querySelectorAll('[data-lane-download]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const laneId = btn.getAttribute('data-lane-download');
+        const pos = Number(btn.getAttribute('data-lane-pos') || 0);
+        if (laneId) {
+          downloadSingleLane(laneId, pos);
+        }
+      });
+    });
+
     grid.querySelectorAll('[data-lane-scrub]').forEach((scrubEl) => {
       const laneId = scrubEl.getAttribute('data-lane-scrub');
       const rendered = state.laneResults[laneId];
-      if (!rendered || !rendered.audio_url || state.generating) return;
+      if (!rendered || !rendered.audio_url) return;
       attachScrubHandler(scrubEl, (ratio) => {
         if (!laneAudioEl) return;
         if (state.activeLaneId !== laneId) {
@@ -1458,6 +2055,7 @@
       });
     });
 
+    updateStageToolbar();
     syncAllPlayheads();
   }
 
@@ -1608,7 +2206,8 @@
       const cursor = document.querySelector('[data-lane-cursor="' + laneId + '"]');
       const scrubWrap = document.querySelector('[data-lane-scrub="' + laneId + '"]');
       const timeSpan = document.querySelector('[data-lane-time="' + laneId + '"]');
-      const isActiveLane = Boolean(laneEl && state.activeLaneId === laneId && laneEl.src && !state.generating);
+      const hasLaneAudio = Boolean(state.laneResults[laneId] && state.laneResults[laneId].audio_url);
+      const isActiveLane = Boolean(laneEl && state.activeLaneId === laneId && laneEl.src && hasLaneAudio);
 
       if (isActiveLane) {
         const fallbackSec = Number(timeSpan ? timeSpan.getAttribute('data-default-sec') : 3) || 3;
@@ -1667,6 +2266,36 @@
   const SILENT_WAV_DATA_URI =
     'data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQIAAAAAAA==';
   const GENERATE_TIMEOUT_MS = 600000;
+  const GENERATE_POLL_INTERVAL_MS = 2500;
+  const GENERATE_POLL_REQ_TIMEOUT_MS = 20000;
+  const MAX_GENERATE_POLL_RETRIES = 4;
+
+  function getPollIntervalMs() {
+    const override = Number(window.__STUDIO_POLL_INTERVAL_MS);
+    return Number.isFinite(override) && override >= 40 ? override : GENERATE_POLL_INTERVAL_MS;
+  }
+
+  function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function persistActiveJobId(jobId) {
+    try {
+      if (jobId) {
+        localStorage.setItem(LS_ACTIVE_JOB_KEY, jobId);
+      } else {
+        localStorage.removeItem(LS_ACTIVE_JOB_KEY);
+      }
+    } catch (_) {}
+  }
+
+  function getStoredActiveJobId() {
+    try {
+      return (localStorage.getItem(LS_ACTIVE_JOB_KEY) || '').trim();
+    } catch (_) {
+      return '';
+    }
+  }
 
   function clearPretrainPoll() {
     if (state.pretrainPollTimerId) {
@@ -1682,12 +2311,17 @@
       updateModalStatus();
       return;
     }
+    let keepPolling = Boolean(
+      state.pretrainStatus && (state.pretrainStatus.state === 'queued' || state.pretrainStatus.state === 'running')
+    );
+    let nextDelayMs = 5000;
     try {
       const res = await fetch(buildEndpointRouteUrl(state.modalEndpoint, '/pretrain/status'), {
         method: 'GET',
         headers: { Authorization: 'Bearer ' + state.modalPasskey },
       });
       if (res.status === 404) {
+        keepPolling = false;
         state.pretrainStatus = {
           state: 'idle',
           profiles_completed: [],
@@ -1697,17 +2331,28 @@
         updateModalStatus();
         return;
       }
-      if (!res.ok) return;
+      if (!res.ok) {
+        nextDelayMs = 7000;
+        return;
+      }
       const data = await res.json();
       if (data && data.pretrain) {
         state.pretrainStatus = data.pretrain;
-        updateModalStatus();
-        if (data.pretrain.state === 'queued' || data.pretrain.state === 'running') {
-          clearPretrainPoll();
-          state.pretrainPollTimerId = setTimeout(refreshPretrainStatus, 5000);
+        keepPolling = data.pretrain.state === 'queued' || data.pretrain.state === 'running';
+        const pop = document.getElementById('modalPopover');
+        if (state.modalErrorText && !state.modalAuthError && (!pop || pop.hidden)) {
+          state.modalErrorText = '';
         }
+        updateModalStatus();
       }
-    } catch (_) {}
+    } catch (_) {
+      nextDelayMs = 7000;
+    } finally {
+      clearPretrainPoll();
+      if (keepPolling && isModalReady()) {
+        state.pretrainPollTimerId = setTimeout(refreshPretrainStatus, nextDelayMs);
+      }
+    }
   }
 
   async function triggerModalPretrain() {
@@ -1785,19 +2430,34 @@
     }
   }
 
-  function startGeneratingTimer() {
+  function updatePendingLaneLabelsInPlace() {
+    document.querySelectorAll('[data-lane-time]').forEach((el) => {
+      const laneId = el.getAttribute('data-lane-time');
+      const rendered = laneId ? state.laneResults[laneId] : null;
+      if (rendered && rendered.audio_url) return;
+      const playerWrap = el.closest('.lane-player');
+      const isThisActive = Boolean(
+        state.generating &&
+          state.generateActiveLaneId === laneId &&
+          !/waking/i.test(String(state.generateJobStage || ''))
+      );
+      if (playerWrap) {
+        playerWrap.classList.toggle('is-active-lane', isThisActive);
+      }
+      el.textContent = state.generating ? formatPendingLaneTimeLabel(laneId) : '—';
+    });
+  }
+
+  function startGeneratingTimer(customStartEpochMs) {
     stopGeneratingTimer();
-    state.generateStartedAt = Date.now();
+    state.generateStartedAt = customStartEpochMs || Date.now();
     state.generateTimerId = setInterval(() => {
       if (!state.generating) {
         stopGeneratingTimer();
         return;
       }
       updateModalStatus();
-      const label = formatGeneratingElapsedLabel(true);
-      document.querySelectorAll('[data-lane-time]').forEach((el) => {
-        el.textContent = label;
-      });
+      updatePendingLaneLabelsInPlace();
     }, 500);
   }
 
@@ -1808,6 +2468,289 @@
     }
   }
 
+  function ingestProgressLanes(lanesArr, profilesReadyArr, laneAudioEl, allowAutoPlay) {
+    if (Array.isArray(profilesReadyArr)) {
+      const prevCompleted =
+        state.pretrainStatus && Array.isArray(state.pretrainStatus.profiles_completed)
+          ? state.pretrainStatus.profiles_completed
+          : [];
+      const merged = profilesReadyArr.length >= prevCompleted.length ? profilesReadyArr : prevCompleted;
+      state.pretrainStatus = Object.assign({}, state.pretrainStatus || {}, {
+        profiles_completed: merged,
+        profiles_total: 5,
+      });
+    }
+
+    let addedAnyNewLane = false;
+    if (Array.isArray(lanesArr)) {
+      lanesArr.forEach((item) => {
+        if (!item || !item.lane_id || !item.audio_url) return;
+        const existing = state.laneResults[item.lane_id];
+        if (existing && existing.audio_url === item.audio_url) return;
+
+        const copy = Object.assign({}, item);
+        const wavSec = parseWavDataUriDurationSec(copy.audio_url);
+        copy.actual_duration_sec =
+          wavSec > 0
+            ? wavSec
+            : typeof copy.duration_sec === 'number' && copy.duration_sec > 0
+              ? copy.duration_sec
+              : 0;
+        state.laneResults[copy.lane_id] = copy;
+        addedAnyNewLane = true;
+
+        decodeGeneratedAudioPeaksAndDuration(copy).then(() => {
+          if (state.laneResults[copy.lane_id] === copy) {
+            renderStage();
+          }
+        });
+      });
+    }
+
+    state.generateLanesCompleted = getReadyLanesCount();
+    if (addedAnyNewLane) {
+      renderStage();
+      if (allowAutoPlay && !state.generateAutoPlayed && laneAudioEl) {
+        const firstOrderedDef =
+          state.manifest && state.manifest.lanes && state.manifest.lanes[state.laneOrder[0]];
+        const candidate =
+          (firstOrderedDef &&
+          state.laneResults[firstOrderedDef.lane_id] &&
+          state.laneResults[firstOrderedDef.lane_id].audio_url
+            ? state.laneResults[firstOrderedDef.lane_id]
+            : null) ||
+          (Array.isArray(lanesArr)
+            ? lanesArr
+                .map((x) => (x && x.lane_id ? state.laneResults[x.lane_id] : null))
+                .find((x) => x && x.audio_url)
+            : null);
+
+        if (candidate && candidate.audio_url) {
+          state.generateAutoPlayed = true;
+          state.activeLaneId = candidate.lane_id;
+          state.playingLaneId = candidate.lane_id;
+          laneAudioEl.muted = false;
+          laneAudioEl.src = candidate.audio_url;
+          laneAudioEl
+            .play()
+            .then(() => {
+              startPlayheadRaf();
+            })
+            .catch(() => {
+              state.playingLaneId = null;
+              syncAllPlayheads();
+            });
+          syncAllPlayheads();
+        }
+      }
+    }
+    return addedAnyNewLane;
+  }
+
+  async function fetchGenerateStatusOnce(jobId) {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const tId = ctrl ? setTimeout(() => ctrl.abort(), GENERATE_POLL_REQ_TIMEOUT_MS) : 0;
+    try {
+      return await fetch(buildGenerateStatusUrl(state.modalEndpoint, jobId), {
+        method: 'GET',
+        headers: { Authorization: 'Bearer ' + state.modalPasskey },
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+    } finally {
+      if (tId) clearTimeout(tId);
+    }
+  }
+
+  async function pollGenerateJobUntilDone(jobId, runToken, laneAudioEl, allowAutoPlay) {
+    let consecutiveFailures = 0;
+    const deadlineMs = Date.now() + GENERATE_TIMEOUT_MS * 2;
+
+    while (Date.now() < deadlineMs) {
+      if (runToken !== state.generateRunToken || !isModalReady()) return;
+      await sleepMs(getPollIntervalMs());
+      if (runToken !== state.generateRunToken || !isModalReady()) return;
+
+      let res = null;
+      try {
+        res = await fetchGenerateStatusOnce(jobId);
+      } catch (_) {
+        res = null;
+      }
+      if (runToken !== state.generateRunToken) return;
+
+      if (!res) {
+        consecutiveFailures += 1;
+        if (consecutiveFailures <= MAX_GENERATE_POLL_RETRIES) continue;
+        state.modalAuthError = false;
+        openModalPopover('Lost connection while polling Modal job status. Tap Generate to retry.', false);
+        return;
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        state.modalAuthError = true;
+        openModalPopover('Invalid passkey.', false);
+        return;
+      }
+
+      if (!res.ok) {
+        consecutiveFailures += 1;
+        if (consecutiveFailures <= MAX_GENERATE_POLL_RETRIES) continue;
+        state.modalAuthError = false;
+        openModalPopover(
+          res.status === 404
+            ? 'Generation job expired on Modal — tap Generate to start a new run.'
+            : 'Modal status error (' + res.status + '). Tap Generate to retry.',
+          false
+        );
+        return;
+      }
+
+      const job = await res.json().catch(() => null);
+      if (!job || typeof job !== 'object') {
+        consecutiveFailures += 1;
+        if (consecutiveFailures <= MAX_GENERATE_POLL_RETRIES) continue;
+        openModalPopover('Invalid status response from Modal.', false);
+        return;
+      }
+
+      consecutiveFailures = 0;
+      state.generateJobStage = job.stage || state.generateJobStage;
+      state.generateActiveLaneId = job.active_lane_id || null;
+      if (job.created_at) state.currentRunCreatedAt = job.created_at;
+      if (job.slice_id) state.currentRunSliceId = job.slice_id;
+
+      if (Array.isArray(job.lanes) && job.lanes.length > 0) {
+        ingestProgressLanes(job.lanes, job.profiles_ready, laneAudioEl, allowAutoPlay);
+      }
+      updateModalStatus();
+      updatePendingLaneLabelsInPlace();
+
+      if (job.status === 'ready') {
+        return;
+      }
+      if (job.status === 'error' || job.ok === false) {
+        state.modalAuthError = false;
+        openModalPopover(job.error || 'Modal generation failed.', false);
+        return;
+      }
+    }
+
+    state.modalAuthError = false;
+    openModalPopover('GPU still warming / downloading models on first run — retry in 60s.', false);
+  }
+
+  async function refreshRecentRuns(opts) {
+    const options = opts || {};
+    if (!isModalReady()) {
+      state.recentRuns = [];
+      closeRecentMenu();
+      updateStageToolbar();
+      return;
+    }
+    try {
+      const res = await fetch(buildEndpointRouteUrl(state.modalEndpoint, '/generate/recent'), {
+        method: 'GET',
+        headers: { Authorization: 'Bearer ' + state.modalPasskey },
+      });
+      if (res.status === 404 || !res.ok) {
+        if (res.status === 404) {
+          state.recentRuns = [];
+          updateStageToolbar();
+        }
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (!data || !Array.isArray(data.runs)) return;
+      state.recentRuns = data.runs;
+      renderRecentRunsMenu();
+
+      if (options.autoRestoreIfEmpty && !state.generating && getReadyLanesCount() === 0) {
+        const storedId = getStoredActiveJobId();
+        const activeId =
+          data.active_job_id ||
+          (storedId &&
+            data.runs.some((r) => r.job_id === storedId && (r.status === 'queued' || r.status === 'running'))
+            ? storedId
+            : '');
+        if (activeId) {
+          await loadModalRunByJobId(activeId, { resumeIfRunning: true, autoRestored: true });
+          return;
+        }
+        const readyId =
+          (storedId && data.runs.some((r) => r.job_id === storedId && r.status === 'ready')
+            ? storedId
+            : '') || data.latest_ready_job_id;
+        if (readyId) {
+          await loadModalRunByJobId(readyId, { resumeIfRunning: false, autoRestored: true });
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function loadModalRunByJobId(jobId, opts) {
+    const options = opts || {};
+    if (!isModalReady() || !jobId) return;
+    const laneAudioEl = document.getElementById('laneAudioPlayer');
+    try {
+      const res = await fetchGenerateStatusOnce(jobId);
+      if (!res.ok) return;
+      const job = await res.json().catch(() => null);
+      if (!job || typeof job !== 'object') return;
+
+      const runToken = ++state.generateRunToken;
+      if (laneAudioEl && !laneAudioEl.paused) {
+        laneAudioEl.pause();
+      }
+      state.playingLaneId = null;
+      state.activeLaneId = null;
+      state.laneResults = {};
+      state.generateJobId = jobId;
+      state.currentRunCreatedAt = job.created_at || '';
+      state.currentRunSliceId = job.slice_id || state.activeSliceId;
+      persistActiveJobId(jobId);
+
+      if (Array.isArray(job.lanes) && job.lanes.length > 0) {
+        ingestProgressLanes(job.lanes, job.profiles_ready, laneAudioEl, false);
+      }
+
+      const isLive = job.status === 'queued' || job.status === 'running';
+      if (isLive && options.resumeIfRunning !== false) {
+        const createdMs = job.created_at ? Date.parse(job.created_at) : NaN;
+        const startEpoch = Number.isFinite(createdMs) ? createdMs : Date.now();
+        state.generating = true;
+        state.generateAutoPlayed = false;
+        state.generateJobStage = job.stage || 'Rendering on L4 GPU…';
+        state.generateActiveLaneId = job.active_lane_id || null;
+        state.stageNoteText = '';
+        startGeneratingTimer(startEpoch);
+        updateModalStatus();
+        renderStage();
+        try {
+          await pollGenerateJobUntilDone(jobId, runToken, laneAudioEl, false);
+        } finally {
+          if (runToken === state.generateRunToken) {
+            stopGeneratingTimer();
+            state.generating = false;
+            state.generateActiveLaneId = null;
+            updateModalStatus();
+            renderStage();
+            refreshRecentRuns({ autoRestoreIfEmpty: false });
+          }
+        }
+        return;
+      }
+
+      const shortTime = formatShortRunTime(job.created_at || job.updated_at);
+      const sliceLabel = resolveSliceDisplayName(job.slice_id);
+      state.stageNoteText =
+        (options.autoRestored ? 'Restored latest run · ' : 'Loaded · ') +
+        sliceLabel +
+        (shortTime ? ' (' + shortTime + ')' : '');
+      renderRecentRunsMenu();
+      renderStage();
+    } catch (_) {}
+  }
+
   async function runModalGeneration() {
     if (!isModalReady()) {
       openModalPopover('', true);
@@ -1815,13 +2758,24 @@
     }
     if (state.generating) return;
 
+    const runToken = ++state.generateRunToken;
     const laneAudioEl = document.getElementById('laneAudioPlayer');
     if (laneAudioEl && !laneAudioEl.paused) {
       laneAudioEl.pause();
     }
     pauseOtherPlayers('none');
+    closeRecentMenu();
     state.playingLaneId = null;
     state.activeLaneId = null;
+    state.laneResults = {};
+    state.generateJobId = null;
+    state.generateJobStage = 'Waking L4 GPU…';
+    state.generateActiveLaneId = null;
+    state.generateLanesCompleted = 0;
+    state.generateAutoPlayed = false;
+    state.currentRunCreatedAt = new Date().toISOString();
+    state.currentRunSliceId = state.activeSliceId;
+    state.stageNoteText = '';
     state.modalErrorText = '';
     state.modalAuthError = false;
     state.generating = true;
@@ -1854,6 +2808,7 @@
     const customStyle = state.customStyleRefs.find((x) => x.id === state.activeSliceId) || null;
 
     const payload = {
+      async_job: true,
       slice_id: state.activeSliceId,
       input_mode: state.inputMode,
       prompt: document.getElementById('promptInput').value.trim(),
@@ -1873,12 +2828,11 @@
     }
 
     const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutId = abortCtrl
+    let timeoutId = abortCtrl
       ? setTimeout(() => {
           abortCtrl.abort();
         }, GENERATE_TIMEOUT_MS)
       : 0;
-    let autoPlayLane = null;
 
     try {
       const res = await fetch(buildGenerateUrl(state.modalEndpoint), {
@@ -1890,6 +2844,12 @@
         body: JSON.stringify(payload),
         signal: abortCtrl ? abortCtrl.signal : undefined,
       });
+
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+        timeoutId = 0;
+      }
+      if (runToken !== state.generateRunToken) return;
 
       if (res.status === 401 || res.status === 403) {
         state.modalAuthError = true;
@@ -1917,69 +2877,54 @@
       }
 
       const data = await res.json();
-      if (data && Array.isArray(data.profiles_ready)) {
-        state.pretrainStatus = Object.assign({}, state.pretrainStatus || {}, {
-          profiles_completed: data.profiles_ready,
-          profiles_total: 5,
-        });
-      }
-      const nextResults = {};
-      if (data && Array.isArray(data.lanes)) {
-        data.lanes.forEach((item) => {
-          if (item && item.lane_id) {
-            const wavSec = parseWavDataUriDurationSec(item.audio_url);
-            item.actual_duration_sec = wavSec > 0
-              ? wavSec
-              : (data && Array.isArray(data.profiles_ready) && typeof item.duration_sec === 'number' ? item.duration_sec : 0);
-            nextResults[item.lane_id] = item;
-            if (!wavSec && item.audio_url) {
-              probeExactAudioDurationSec(item.audio_url).then((measured) => {
-                if (measured > 0 && state.laneResults[item.lane_id] === item) {
-                  item.actual_duration_sec = measured;
-                  renderStage();
-                }
-              });
-            }
-          }
-        });
-      }
-      state.laneResults = nextResults;
+      if (runToken !== state.generateRunToken) return;
 
-      const firstLaneDef = state.manifest && state.manifest.lanes && state.manifest.lanes[state.laneOrder[0]];
-      if (firstLaneDef && nextResults[firstLaneDef.lane_id] && nextResults[firstLaneDef.lane_id].audio_url) {
-        autoPlayLane = nextResults[firstLaneDef.lane_id];
+      if (data && data.job_id) {
+        state.generateJobId = data.job_id;
+        persistActiveJobId(data.job_id);
+      }
+      if (data && data.created_at) {
+        state.currentRunCreatedAt = data.created_at;
+      }
+
+      if (data && data.job_id && (data.status === 'queued' || data.status === 'running')) {
+        state.generateJobStage = data.stage || 'Waking L4 GPU…';
+        state.generateActiveLaneId = data.active_lane_id || null;
+        if (Array.isArray(data.lanes) && data.lanes.length > 0) {
+          ingestProgressLanes(data.lanes, data.profiles_ready, laneAudioEl, true);
+        }
+        updateModalStatus();
+        updatePendingLaneLabelsInPlace();
+        await pollGenerateJobUntilDone(data.job_id, runToken, laneAudioEl, true);
+        return;
+      }
+
+      // Synchronous backward-compatible response (`{ lanes: [...] }`)
+      if (data && Array.isArray(data.lanes)) {
+        ingestProgressLanes(data.lanes, data.profiles_ready, laneAudioEl, true);
       }
     } catch (err) {
+      if (runToken !== state.generateRunToken) return;
+      const elapsedSec = getGenerateElapsedSec();
       const timedOut = Boolean(err && err.name === 'AbortError');
       state.modalAuthError = false;
-      openModalPopover(
-        timedOut
-          ? 'GPU wake-up timed out (120s). Tap Generate again now that the container is warm.'
-          : 'Could not reach Modal endpoint.',
-        false
-      );
+      if (timedOut || elapsedSec >= 90) {
+        openModalPopover(
+          'GPU still warming / downloading models on first run — retry in 60s (or git pull & modal deploy for background polling).',
+          false
+        );
+      } else {
+        openModalPopover('Could not reach Modal endpoint.', false);
+      }
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
-      stopGeneratingTimer();
-      state.generating = false;
-      updateModalStatus();
-      renderStage();
-
-      if (autoPlayLane && laneAudioEl) {
-        state.activeLaneId = autoPlayLane.lane_id;
-        state.playingLaneId = autoPlayLane.lane_id;
-        laneAudioEl.muted = false;
-        laneAudioEl.src = autoPlayLane.audio_url;
-        laneAudioEl
-          .play()
-          .then(() => {
-            startPlayheadRaf();
-          })
-          .catch(() => {
-            state.playingLaneId = null;
-            syncAllPlayheads();
-          });
-        syncAllPlayheads();
+      if (runToken === state.generateRunToken) {
+        stopGeneratingTimer();
+        state.generating = false;
+        state.generateActiveLaneId = null;
+        updateModalStatus();
+        renderStage();
+        refreshRecentRuns({ autoRestoreIfEmpty: false });
       }
     }
   }
@@ -2048,6 +2993,8 @@
       refreshPretrainStatus();
       if (shouldRun) {
         runModalGeneration();
+      } else {
+        refreshRecentRuns({ autoRestoreIfEmpty: true });
       }
     }
 
@@ -2067,17 +3014,27 @@
 
     modalClearBtn.addEventListener('click', () => {
       clearPretrainPoll();
+      stopGeneratingTimer();
+      state.generateRunToken += 1;
+      state.generating = false;
+      state.generateJobId = null;
+      state.generateActiveLaneId = null;
+      state.recentRuns = [];
+      state.stageNoteText = '';
       state.modalEndpoint = '';
       state.modalPasskey = '';
       state.modalErrorText = '';
       state.modalAuthError = false;
       state.pretrainStatus = null;
+      persistActiveJobId('');
       try {
         localStorage.removeItem(LS_ENDPOINT_KEY);
         localStorage.removeItem(LS_PASSKEY_KEY);
       } catch (_) {}
+      closeRecentMenu();
       closeModalPopover();
       updateModalStatus();
+      renderStage();
     });
 
     const generateBtn = document.getElementById('generateAllBtn');
@@ -2374,6 +3331,39 @@
       renderStage();
     });
 
+    const dlAllBtn = document.getElementById('downloadAllBtn');
+    if (dlAllBtn) {
+      dlAllBtn.addEventListener('click', () => {
+        downloadAllLanesZip();
+      });
+    }
+
+    const recentAnchor = document.getElementById('recentDropdownAnchor');
+    const recentBtn = document.getElementById('recentRunsBtn');
+    if (recentBtn) {
+      recentBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (state.recentMenuOpen) {
+          closeRecentMenu();
+        } else {
+          openRecentMenu();
+        }
+      });
+    }
+
+    document.addEventListener('click', (e) => {
+      if (state.recentMenuOpen && recentAnchor && !recentAnchor.contains(e.target)) {
+        closeRecentMenu();
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.recentMenuOpen) {
+        closeRecentMenu();
+        if (recentBtn) recentBtn.focus();
+      }
+    });
+
     document.getElementById('promptInput').addEventListener('input', () => {
       if (state.activePresetId) {
         state.activePresetId = null;
@@ -2477,6 +3467,7 @@
     wireControls();
     if (isModalReady()) {
       refreshPretrainStatus();
+      refreshRecentRuns({ autoRestoreIfEmpty: true });
     }
   });
 })();

@@ -28,4 +28,4 @@ All 52 full-length released Music Map tracks (`135.6 MiB`) are pulled directly i
   .venv/bin/modal run backends/modal_worker.py::pretrain_all --tracks-dir "/path/to/Dropbox/Music"
   ```
 
-Once pre-trained, every **Generate** tap loads the saved Volume adapters and renders in seconds with zero retraining.
+Once pre-trained, every **Generate** tap spawns a detached background L4 job, streams each finished lane progressively into the audition deck, and persists `.mp3` renders under `/models/renders/` on your `personal-style-studio-models` Volume (recoverable anytime via **Recent** or Modal **Storage**).

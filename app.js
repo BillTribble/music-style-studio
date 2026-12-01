@@ -9,6 +9,7 @@
     modalEndpoint: '',
     modalPasskey: '',
     modalErrorText: '',
+    modalAuthError: false,
     pendingGenerateAfterSave: false,
     generating: false,
     laneResults: {},
@@ -54,8 +55,11 @@
 
   function buildGenerateUrl(baseEndpoint) {
     const parsed = new URL(baseEndpoint);
-    if (!parsed.pathname || parsed.pathname === '/') {
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (!cleanPath || cleanPath === '/health') {
       parsed.pathname = '/generate';
+    } else {
+      parsed.pathname = cleanPath;
     }
     return parsed.toString();
   }
@@ -90,7 +94,7 @@
     if (state.generating) {
       text.textContent = 'Modal · Generating';
     } else if (state.modalErrorText) {
-      text.textContent = 'Modal · Check key';
+      text.textContent = state.modalAuthError ? 'Modal · Check key' : 'Modal · Error';
     } else if (ready) {
       text.textContent = 'Modal · Ready';
     } else {
@@ -465,6 +469,7 @@
     }
     state.playingLaneId = null;
     state.modalErrorText = '';
+    state.modalAuthError = false;
     state.generating = true;
     updateModalStatus();
     renderStage();
@@ -504,13 +509,29 @@
 
       if (res.status === 401 || res.status === 403) {
         state.generating = false;
+        state.modalAuthError = true;
         openModalPopover('Invalid passkey.', false);
         renderStage();
         return;
       }
       if (!res.ok) {
+        let errDetail = '';
+        try {
+          const errJson = await res.json();
+          if (errJson && typeof errJson.error === 'string') {
+            errDetail = errJson.error;
+          } else if (
+            res.status === 422 &&
+            errJson &&
+            Array.isArray(errJson.detail) &&
+            errJson.detail.some((d) => d && Array.isArray(d.loc) && d.loc[1] === 'req')
+          ) {
+            errDetail = 'Update Modal worker: git pull && .venv/bin/modal deploy backends/modal_worker.py';
+          }
+        } catch (_) {}
         state.generating = false;
-        openModalPopover('Modal error (' + res.status + ').', false);
+        state.modalAuthError = false;
+        openModalPopover(errDetail || 'Modal error (' + res.status + ').', false);
         renderStage();
         return;
       }
@@ -583,6 +604,7 @@
       state.modalEndpoint = check.normalized;
       state.modalPasskey = passkey;
       state.modalErrorText = '';
+      state.modalAuthError = false;
       try {
         localStorage.setItem(LS_ENDPOINT_KEY, state.modalEndpoint);
         localStorage.setItem(LS_PASSKEY_KEY, state.modalPasskey);
@@ -610,6 +632,7 @@
       state.modalEndpoint = '';
       state.modalPasskey = '';
       state.modalErrorText = '';
+      state.modalAuthError = false;
       try {
         localStorage.removeItem(LS_ENDPOINT_KEY);
         localStorage.removeItem(LS_PASSKEY_KEY);

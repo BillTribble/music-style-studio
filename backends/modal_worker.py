@@ -8,8 +8,6 @@ Architecture:
   - `render_audition` (NVIDIA L4 GPU worker): scales to 0 replicas ($0/hr idle) between runs.
 """
 
-from __future__ import annotations
-
 import argparse
 import base64
 import hmac
@@ -19,7 +17,13 @@ import math
 import os
 from pathlib import Path
 import struct
+from typing import Optional
 import wave
+
+try:
+    from fastapi import Request
+except ImportError:
+    Request = object  # type: ignore[assignment,misc]
 
 STUDIO_DIR = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = STUDIO_DIR / "manifests" / "studio_manifest.json"
@@ -28,11 +32,16 @@ SECRET_NAME = "personal-style-studio-auth"
 DEFAULT_CORS_ORIGINS = [
     "https://billtribble.github.io",
     "https://billtribble.com",
+    "https://www.billtribble.com",
     "http://localhost:8847",
     "http://127.0.0.1:8847",
     "http://localhost:8000",
     "http://127.0.0.1:8000",
 ]
+DEFAULT_CORS_ORIGIN_REGEX = (
+    r"^https://[a-z0-9-]+(\.preview)?\.app\.github\.dev$|"
+    r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+)
 
 LANE_DEFS = [
     {"lane_id": "lane_1_acestep_lora", "title": "ACE-Step 1.5", "max_duration_sec": 600, "root_hz": 146.83},
@@ -54,7 +63,7 @@ def allowed_cors_origins() -> list[str]:
     return origins
 
 
-def verify_bearer_passkey(auth_header: str | None, expected_passkey: str | None) -> tuple[bool, int, str]:
+def verify_bearer_passkey(auth_header: Optional[str], expected_passkey: Optional[str]) -> tuple:
     """Constant-time Bearer token check; fails closed if STUDIO_PASSKEY is unset."""
     secret = (expected_passkey or "").strip()
     if not secret:
@@ -204,20 +213,23 @@ if modal is not None:
     )
     @modal.asgi_app()
     def api():
-        from fastapi import FastAPI, Request
+        from fastapi import FastAPI, Request as FastAPIRequest
         from fastapi.middleware.cors import CORSMiddleware
         from fastapi.responses import JSONResponse
+
+        globals()["Request"] = FastAPIRequest
 
         web_app = FastAPI(title="Personal Style Studio Modal Gateway", docs_url=None, redoc_url=None)
         web_app.add_middleware(
             CORSMiddleware,
             allow_origins=allowed_cors_origins(),
+            allow_origin_regex=DEFAULT_CORS_ORIGIN_REGEX,
             allow_methods=["GET", "POST", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type"],
             max_age=86400,
         )
 
-        def _check_auth(req: Request) -> JSONResponse | None:
+        def _check_auth(req: FastAPIRequest) -> Optional[JSONResponse]:
             ok, status, detail = verify_bearer_passkey(
                 req.headers.get("authorization"),
                 os.environ.get("STUDIO_PASSKEY"),
@@ -226,8 +238,12 @@ if modal is not None:
                 return JSONResponse({"ok": False, "error": detail}, status_code=status)
             return None
 
+        @web_app.get("/")
+        async def root():
+            return {"ok": True, "app": "personal-style-studio", "status": "ready"}
+
         @web_app.get("/health")
-        async def health(req: Request):
+        async def health(req: FastAPIRequest):
             denied = _check_auth(req)
             if denied is not None:
                 return denied
@@ -235,12 +251,13 @@ if modal is not None:
 
         @web_app.post("/")
         @web_app.post("/generate")
-        async def generate(req: Request):
+        async def generate(req: FastAPIRequest):
             denied = _check_auth(req)
             if denied is not None:
                 return denied
             try:
-                body = await req.json()
+                raw = await req.body()
+                body = json.loads(raw.decode("utf-8")) if raw else {}
             except Exception:
                 body = {}
             if not isinstance(body, dict):

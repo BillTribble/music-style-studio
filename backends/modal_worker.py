@@ -76,6 +76,21 @@ def verify_bearer_passkey(auth_header: Optional[str], expected_passkey: Optional
     return True, 200, "ok"
 
 
+def _clean_b64_audio(raw_val: object, max_chars: int = 12_000_000):
+    if not isinstance(raw_val, str) or not raw_val:
+        return None
+    val = raw_val.strip()
+    if val.startswith("data:") and "," in val:
+        val = val.split(",", 1)[1].strip()
+    if not val or len(val) > max_chars:
+        return None
+    try:
+        base64.b64decode(val[:64], validate=False)
+    except Exception:
+        return None
+    return val
+
+
 def sanitize_generation_request(payload: dict) -> dict:
     slice_id = str(payload.get("slice_id") or "psychedailies")[:64]
     input_mode = "ref_track" if payload.get("input_mode") == "ref_track" else "prompt_only"
@@ -99,6 +114,14 @@ def sanitize_generation_request(payload: dict) -> dict:
             "window_start_sec": max(0, int(round(float(ref.get("window_start_sec") or 0)))),
             "window_sec": 20,
         }
+        ref_b64 = _clean_b64_audio(ref.get("audio_b64"))
+        if ref_b64:
+            clean_ref["audio_b64"] = ref_b64
+            clean_ref["audio_mime"] = str(ref.get("audio_mime") or "audio/wav")[:80]
+
+    style_audio_b64 = _clean_b64_audio(payload.get("reference_audio_b64"))
+    style_audio_name = str(payload.get("reference_audio_name") or "")[:180] if style_audio_b64 else ""
+    style_audio_mime = str(payload.get("reference_audio_mime") or "audio/mpeg")[:80] if style_audio_b64 else ""
 
     return {
         "slice_id": slice_id,
@@ -107,6 +130,9 @@ def sanitize_generation_request(payload: dict) -> dict:
         "bpm": bpm,
         "duration_sec": duration_sec,
         "reference_track": clean_ref,
+        "reference_audio_b64": style_audio_b64,
+        "reference_audio_name": style_audio_name,
+        "reference_audio_mime": style_audio_mime,
     }
 
 

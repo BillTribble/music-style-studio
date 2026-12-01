@@ -413,8 +413,8 @@ def build_manifest(music_map_dir: Path) -> dict:
             {
                 "lane_id": "lane_1_acestep_lora",
                 "title": "ACE-Step 1.5",
-                "role": "Full track · Personal LoRA",
-                "base_role": "Full track · Base weights",
+                "role": "",
+                "base_role": "",
                 "supports_prompt_only": True,
                 "supports_reference_audio": True,
                 "max_duration_sec": 600,
@@ -423,8 +423,8 @@ def build_manifest(music_map_dir: Path) -> dict:
             {
                 "lane_id": "lane_2_stable_audio_lora",
                 "title": "Stable Audio Open",
-                "role": "Synth & stems · Personal LoRA",
-                "base_role": "Synth & stems · Base weights",
+                "role": "Instrumental",
+                "base_role": "Instrumental",
                 "supports_prompt_only": True,
                 "supports_reference_audio": True,
                 "max_duration_sec": 47,
@@ -433,8 +433,8 @@ def build_manifest(music_map_dir: Path) -> dict:
             {
                 "lane_id": "lane_3_zero_shot_dual",
                 "title": "HeartMuLa",
-                "role": "Zero-shot style match",
-                "base_role": "Zero-shot style match",
+                "role": "",
+                "base_role": "",
                 "supports_prompt_only": True,
                 "supports_reference_audio": True,
                 "max_duration_sec": 240,
@@ -443,8 +443,8 @@ def build_manifest(music_map_dir: Path) -> dict:
             {
                 "lane_id": "lane_4_musicgen_style",
                 "title": "MusicGen-Style",
-                "role": "30s stem sketch",
-                "base_role": "30s stem sketch",
+                "role": "Instrumental",
+                "base_role": "Instrumental",
                 "supports_prompt_only": True,
                 "supports_reference_audio": True,
                 "max_duration_sec": 30,

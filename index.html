@@ -67,8 +67,23 @@
     <main class="workspace">
       <aside class="control-rail" aria-label="Studio controls">
         <section class="panel-card">
-          <h2 class="section-title">Style</h2>
+          <div class="card-header-row">
+            <h2 class="section-title">Style</h2>
+            <button type="button" class="icon-circle-btn style-add-btn" id="uploadStyleMp3Btn" aria-label="Upload MP3 style reference" title="Upload MP3 style reference">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+            <input type="file" id="styleMp3FileInput" accept=".mp3,audio/mpeg,audio/*" hidden>
+          </div>
           <div class="profile-list" id="profileList" role="radiogroup" aria-label="Style profile"></div>
+          <div class="style-playback-bar" id="stylePlaybackBar" hidden>
+            <span class="style-playback-title" id="stylePlaybackTitle"></span>
+            <div class="scrub-track" id="styleScrubTrack" role="slider" tabindex="0" aria-label="Style track position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <span class="scrub-fill" id="styleScrubFill"></span>
+              <span class="scrub-playhead" id="styleScrubPlayhead"></span>
+            </div>
+            <span class="num-readout playback-time-readout" id="styleTimeReadout">0:00 / 0:00</span>
+          </div>
+          <audio id="styleAudioPlayer" preload="none"></audio>
         </section>
 
         <section class="panel-card">
@@ -80,18 +95,37 @@
           </div>
 
           <div id="refPickerPanel" class="ref-picker-panel" hidden>
-            <div class="album-filter-row" id="albumFilterRow" aria-label="Albums"></div>
-            <input type="search" id="trackSearchInput" class="text-input" aria-label="Search tracks" placeholder="Search tracks…">
-            <div class="track-list" id="trackList" role="listbox" aria-label="Released tracks"></div>
+            <div class="ref-toolbar-row">
+              <input type="search" id="trackSearchInput" class="text-input ref-search-input" aria-label="Search tracks" placeholder="Search tracks…">
+              <div class="album-dropdown-anchor" id="albumDropdownAnchor">
+                <button type="button" class="tonal-btn filter-dropdown-btn" id="albumFilterBtn" aria-haspopup="true" aria-expanded="false">
+                  <span id="albumFilterLabel">All</span>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <div class="album-filter-menu" id="albumFilterMenu" role="group" aria-label="Filter albums" hidden></div>
+              </div>
+              <button type="button" class="tonal-btn upload-ref-btn" id="uploadRefTrackBtn" aria-label="Upload reference track" title="Upload track">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 20h16"/></svg>
+                <span>Upload</span>
+              </button>
+              <input type="file" id="refTrackFileInput" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg" hidden>
+            </div>
+            <div class="track-list" id="trackList" role="listbox" aria-label="Reference tracks"></div>
             <div class="selected-ref-bar" id="selectedRefBar" hidden>
               <div class="selected-ref-top">
-                <span class="selected-ref-title" id="selectedRefTitle"></span>
-                <div class="selected-ref-actions">
+                <button type="button" class="play-circle-btn is-ready ref-play-btn" id="previewPlayBtn" aria-label="Play reference track" title="Play">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5z"/></svg>
+                </button>
+                <div class="selected-ref-meta">
+                  <span class="selected-ref-title" id="selectedRefTitle"></span>
                   <span class="num-readout selected-ref-window" id="windowReadout">0:40 – 1:00</span>
-                  <button type="button" class="tonal-btn small-btn" id="previewPlayBtn">Preview</button>
                 </div>
+                <span class="num-readout playback-time-readout" id="refTimeReadout">0:00 / 0:00</span>
               </div>
-              <div class="waveform-strip" id="waveformStrip" aria-hidden="true"></div>
+              <div class="waveform-scrub-stage" id="waveformScrubStage" role="slider" tabindex="0" aria-label="Track playhead" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div class="waveform-strip" id="waveformStrip" aria-hidden="true"></div>
+                <span class="playhead-cursor" id="refPlayheadCursor" hidden aria-hidden="true"></span>
+              </div>
               <input type="range" id="windowStartRange" min="0" max="180" value="40" class="slider-input" aria-label="Excerpt start">
               <audio id="refAudioPlayer" preload="none"></audio>
             </div>
@@ -125,6 +159,7 @@
         <audio id="laneAudioPlayer" preload="none"></audio>
       </section>
     </main>
+    <div class="style-info-popover" id="styleInfoPopover" role="tooltip" hidden></div>
   </div>
   <script src="./app.js"></script>
 </body>

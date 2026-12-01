@@ -503,6 +503,52 @@ select:focus-visible {
   padding: 5px 11px;
 }
 
+.icon-circle-btn {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+  flex-shrink: 0;
+}
+
+@media (hover: hover) {
+  .icon-circle-btn:hover {
+    background: var(--md-sys-color-surface-container-high);
+  }
+}
+
+.theme-icon-svg {
+  display: none;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+html[data-theme-mode='light'] #theme-toggle-btn .theme-icon-svg[data-icon='light'],
+html[data-theme-mode='dark'] #theme-toggle-btn .theme-icon-svg[data-icon='dark'],
+html:not([data-theme-mode='light']):not([data-theme-mode='dark']) #theme-toggle-btn .theme-icon-svg[data-icon='auto'] {
+  display: block;
+}
+
+@media (max-width: 840px), (pointer: coarse) {
+  .icon-circle-btn {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
 /* Right Stage — 4 Audition Engine Cards */
 .audition-stage {
   display: flex;

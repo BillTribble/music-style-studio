@@ -730,51 +730,6 @@
       renderStage();
     });
 
-    const themeBtn = document.getElementById('theme-toggle-btn');
-    const mediaQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-    let themeMode = 'auto';
-    try {
-      const stored = localStorage.getItem('studio_theme_mode');
-      if (stored === 'auto' || stored === 'dark' || stored === 'light') {
-        themeMode = stored;
-      }
-    } catch (_) {}
-
-    function applyTheme(mode) {
-      themeMode = mode;
-      const isDark = mode === 'dark' || (mode === 'auto' && Boolean(mediaQuery && mediaQuery.matches));
-      document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
-      if (themeBtn) {
-        themeBtn.setAttribute('data-theme-mode', mode);
-        const cap = mode.charAt(0).toUpperCase() + mode.slice(1);
-        themeBtn.setAttribute('aria-label', 'Theme: ' + cap);
-      }
-    }
-
-    applyTheme(themeMode);
-
-    if (mediaQuery && mediaQuery.addEventListener) {
-      mediaQuery.addEventListener('change', () => {
-        if (themeMode === 'auto') {
-          applyTheme('auto');
-        }
-      });
-    }
-
-    if (themeBtn) {
-      themeBtn.addEventListener('click', () => {
-        const next = themeMode === 'auto' ? 'dark' : themeMode === 'dark' ? 'light' : 'auto';
-        try {
-          if (next === 'auto') {
-            localStorage.removeItem('studio_theme_mode');
-          } else {
-            localStorage.setItem('studio_theme_mode', next);
-          }
-        } catch (_) {}
-        applyTheme(next);
-      });
-    }
-
     document.getElementById('promptInput').addEventListener('input', () => {
       if (state.activePresetId) {
         state.activePresetId = null;
@@ -787,6 +742,72 @@
     });
   }
 
+  function initThemeControl() {
+    const themeBtn = document.getElementById('theme-toggle-btn');
+    const mediaQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    const THEME_LABELS = {
+      auto: 'Theme: Auto (system)',
+      dark: 'Theme: Dark',
+      light: 'Theme: Light',
+    };
+    let themeMode = 'auto';
+    try {
+      const stored = localStorage.getItem('studio_theme_mode') || localStorage.getItem('gm3_theme_mode');
+      if (stored === 'auto' || stored === 'dark' || stored === 'light') {
+        themeMode = stored;
+      }
+    } catch (_) {}
+
+    function applyTheme(mode) {
+      themeMode = mode;
+      const isDark = mode === 'dark' || (mode === 'auto' && Boolean(mediaQuery && mediaQuery.matches));
+      if (isDark) {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      } else {
+        document.documentElement.removeAttribute('data-theme');
+      }
+      document.documentElement.setAttribute('data-theme-mode', mode);
+      if (themeBtn) {
+        themeBtn.setAttribute('data-theme-mode', mode);
+        const label = THEME_LABELS[mode] || THEME_LABELS.auto;
+        themeBtn.setAttribute('aria-label', label);
+        themeBtn.setAttribute('title', label);
+      }
+    }
+
+    applyTheme(themeMode);
+
+    if (mediaQuery) {
+      const onSchemeChange = () => {
+        if (themeMode === 'auto') {
+          applyTheme('auto');
+        }
+      };
+      if (mediaQuery.addEventListener) {
+        mediaQuery.addEventListener('change', onSchemeChange);
+      } else if (mediaQuery.addListener) {
+        mediaQuery.addListener(onSchemeChange);
+      }
+    }
+
+    if (themeBtn) {
+      themeBtn.addEventListener('click', () => {
+        const next = themeMode === 'auto' ? 'dark' : themeMode === 'dark' ? 'light' : 'auto';
+        try {
+          if (next === 'auto') {
+            localStorage.removeItem('studio_theme_mode');
+            localStorage.removeItem('gm3_theme_mode');
+          } else {
+            localStorage.setItem('studio_theme_mode', next);
+            localStorage.setItem('gm3_theme_mode', next);
+          }
+        } catch (_) {}
+        applyTheme(next);
+      });
+    }
+  }
+
+  initThemeControl();
   loadStoredModalConfig();
 
   fetch('./manifests/studio_manifest.json')

@@ -3,7 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
   <title>Personal style studio</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='rgb(14,87,208)'%3E%3Cpath d='M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap" rel="stylesheet">
@@ -11,10 +13,18 @@
   <link rel="stylesheet" href="./styles.css">
   <script>
     (function () {
-      var saved = '';
-      try { saved = localStorage.getItem('studio_theme_mode') || 'auto'; } catch (_) { saved = 'auto'; }
+      var saved = 'auto';
+      try {
+        var raw = localStorage.getItem('studio_theme_mode') || localStorage.getItem('gm3_theme_mode') || 'auto';
+        if (raw === 'auto' || raw === 'dark' || raw === 'light') saved = raw;
+      } catch (_) { saved = 'auto'; }
       var dark = saved === 'dark' || (saved === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      if (dark) {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      } else {
+        document.documentElement.removeAttribute('data-theme');
+      }
+      document.documentElement.setAttribute('data-theme-mode', saved);
     })();
   </script>
 </head>
@@ -46,7 +56,11 @@
           </div>
         </div>
         <button type="button" class="tonal-btn" id="blindToggleBtn" aria-pressed="false">Blind shuffle</button>
-        <button type="button" class="tonal-btn" id="theme-toggle-btn" data-theme-mode="auto" aria-label="Theme: Auto">Theme</button>
+        <button type="button" class="icon-circle-btn" id="theme-toggle-btn" data-theme-mode="auto" aria-label="Theme: Auto (system)" title="Theme: Auto (system)">
+          <svg class="theme-icon-svg" data-icon="auto" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M7.8,16H9.4l0.8-2.3h3.65l0.8,2.3H16.2L12.8,7H11.2L7.8,16Zm2.85-3.6l1.3-3.75h0.1l1.3,3.75h-2.7ZM12,23.3L8.65,20H4V15.35L0.7,12L4,8.65V4H8.65L12,0.7L15.35,4H20V8.65L23.3,12L20,15.35V20H15.35L12,23.3Zm0-2.8L14.5,18H18V14.5L20.5,12L18,9.5V6H14.5L12,3.5L9.5,6H6V9.5L3.5,12L6,14.5V18H9.5L12,20.5ZM12,12Z"/></svg>
+          <svg class="theme-icon-svg" data-icon="light" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M14.13,14.13Q15,13.25 15,12T14.13,9.88T12,9T9.88,9.88T9,12t0.88,2.13T12,15t2.13-0.88ZM8.46,15.54Q7,14.08 7,12Q7,9.92 8.46,8.46T12,7t3.54,1.46T17,12t-1.46,3.54T12,17q-2.07,0-3.54-1.46ZM5,13H1V11H5v2Zm18,0H19V11h4v2ZM11,5V1h2V5H11Zm0,18V19h2v4H11ZM6.4,7.75L3.88,5.32L5.3,3.85l2.4,2.5L6.4,7.75Zm12.3,12.4l-2.42-2.52l1.32-1.38l2.52,2.43L18.7,20.15ZM16.25,6.4l2.43-2.52L20.15,5.3l-2.5,2.4l-1.4-1.3ZM3.85,18.7l2.53-2.43L7.75,17.6L5.33,20.13L3.85,18.7ZM12,12Z"/></svg>
+          <svg class="theme-icon-svg" data-icon="dark" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M12,21q-3.75,0-6.38-2.63T3,12T5.63,5.63T12,3q0.35,0 0.69,0.02q0.34,0.02 0.66,0.07q-1.03,0.73-1.64,1.89T11.1,7.5q0,2.25 1.57,3.82T16.5,12.9q1.38,0 2.53-0.61t1.88-1.64q0.05,0.33 0.07,0.66T21,12q0,3.75-2.63,6.38T12,21Zm0-2q2.2,0 3.95-1.21t2.55-3.16q-0.5,0.13-1,0.2t-1,0.08q-3.07,0-5.24-2.16Q9.1,10.58 9.1,7.5q0-0.5 0.08-1t0.2-1Q7.43,6.3 6.21,8.05T5,12q0,2.9 2.05,4.95T12,19Zm-0.25-6.75Z"/></svg>
+        </button>
       </div>
     </header>
 

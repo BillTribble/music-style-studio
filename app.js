@@ -30,6 +30,9 @@
     loadedStyleId: null,
     activeLaneId: null,
     rafId: 0,
+    pretrainStatus: null,
+    pretrainPollTimerId: null,
+    pretrainSubmitting: false,
   };
 
   function loadStoredModalConfig() {
@@ -62,10 +65,20 @@
     return { ok: true, normalized: parsed.toString().replace(/\/+$/, '') };
   }
 
+  function buildEndpointRouteUrl(baseEndpoint, routePath) {
+    const parsed = new URL(baseEndpoint);
+    let cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (cleanPath === '/generate' || cleanPath === '/health' || cleanPath === '/pretrain' || cleanPath === '/pretrain/status') {
+      cleanPath = '';
+    }
+    parsed.pathname = (cleanPath ? cleanPath : '') + routePath;
+    return parsed.toString();
+  }
+
   function buildGenerateUrl(baseEndpoint) {
     const parsed = new URL(baseEndpoint);
     const cleanPath = parsed.pathname.replace(/\/+$/, '');
-    if (!cleanPath || cleanPath === '/health') {
+    if (!cleanPath || cleanPath === '/health' || cleanPath === '/pretrain' || cleanPath === '/pretrain/status') {
       parsed.pathname = '/generate';
     } else {
       parsed.pathname = cleanPath;
@@ -98,6 +111,43 @@
     return 'Generating · ' + sec + 's…';
   }
 
+  function updatePretrainPanel() {
+    const box = document.getElementById('pretrainSection');
+    const countEl = document.getElementById('pretrainCountBadge');
+    const detailEl = document.getElementById('pretrainDetailText');
+    const btnEl = document.getElementById('pretrainTriggerBtn');
+    if (!box || !countEl || !detailEl || !btnEl) return;
+
+    const ready = isModalReady();
+    box.hidden = !ready;
+    if (!ready) return;
+
+    const st = state.pretrainStatus;
+    const doneCount = st && Array.isArray(st.profiles_completed) ? st.profiles_completed.length : 0;
+    const totalCount = st && st.profiles_total ? st.profiles_total : 5;
+    countEl.textContent = doneCount + ' / ' + totalCount + ' ready';
+
+    const running = Boolean(st && (st.state === 'queued' || st.state === 'running'));
+    if (st && st.detail) {
+      detailEl.textContent = st.detail;
+    } else {
+      detailEl.textContent = 'Train once across all 52 Music Map tracks onto your Modal Volume.';
+    }
+
+    btnEl.disabled = running || state.pretrainSubmitting;
+    if (state.pretrainSubmitting) {
+      btnEl.textContent = 'Starting pre-train…';
+    } else if (running) {
+      btnEl.textContent = 'Pre-training on L4 GPU…';
+    } else if (doneCount >= totalCount) {
+      btnEl.textContent = 'Re-run pre-train';
+    } else if (doneCount > 0) {
+      btnEl.textContent = 'Resume pre-training';
+    } else {
+      btnEl.textContent = 'Pre-train profiles';
+    }
+  }
+
   function updateModalStatus() {
     const badge = document.getElementById('modalStatusBtn');
     const text = document.getElementById('modalStatusText');
@@ -106,9 +156,14 @@
     if (!badge || !text) return;
 
     const ready = isModalReady();
-    badge.classList.toggle('is-queued', state.generating);
+    const st = state.pretrainStatus;
+    const pretraining = Boolean(st && (st.state === 'queued' || st.state === 'running'));
+    const doneCount = st && Array.isArray(st.profiles_completed) ? st.profiles_completed.length : 0;
+    const totalCount = st && st.profiles_total ? st.profiles_total : 5;
+
+    badge.classList.toggle('is-queued', state.generating || pretraining);
     badge.classList.toggle('is-error', !state.generating && Boolean(state.modalErrorText));
-    badge.classList.toggle('is-active', !state.generating && !state.modalErrorText && ready);
+    badge.classList.toggle('is-active', !state.generating && !pretraining && !state.modalErrorText && ready);
 
     if (state.generating) {
       const sec = state.generateStartedAt
@@ -117,8 +172,10 @@
       text.textContent = sec >= 6 ? 'Modal · Waking GPU ' + sec + 's' : 'Modal · Generating ' + sec + 's';
     } else if (state.modalErrorText) {
       text.textContent = state.modalAuthError ? 'Modal · Check key' : 'Modal · Error';
+    } else if (pretraining) {
+      text.textContent = 'Modal · Pre-training ' + doneCount + '/' + totalCount;
     } else if (ready) {
-      text.textContent = 'Modal · Ready';
+      text.textContent = doneCount >= totalCount ? 'Modal · 5/5 trained' : 'Modal · Ready';
     } else {
       text.textContent = 'Modal · Setup';
     }
@@ -130,6 +187,7 @@
       genBtn.disabled = state.generating;
       genBtn.textContent = state.generating ? formatGeneratingElapsedLabel(true) : 'Generate';
     }
+    updatePretrainPanel();
   }
 
   function openModalPopover(errorMessage, triggerGenerateOnSave) {
@@ -1608,7 +1666,100 @@
 
   const SILENT_WAV_DATA_URI =
     'data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQIAAAAAAA==';
-  const GENERATE_TIMEOUT_MS = 120000;
+  const GENERATE_TIMEOUT_MS = 600000;
+
+  function clearPretrainPoll() {
+    if (state.pretrainPollTimerId) {
+      clearTimeout(state.pretrainPollTimerId);
+      state.pretrainPollTimerId = null;
+    }
+  }
+
+  async function refreshPretrainStatus() {
+    if (!isModalReady()) {
+      clearPretrainPoll();
+      state.pretrainStatus = null;
+      updateModalStatus();
+      return;
+    }
+    try {
+      const res = await fetch(buildEndpointRouteUrl(state.modalEndpoint, '/pretrain/status'), {
+        method: 'GET',
+        headers: { Authorization: 'Bearer ' + state.modalPasskey },
+      });
+      if (res.status === 404) {
+        state.pretrainStatus = {
+          state: 'idle',
+          profiles_completed: [],
+          profiles_total: 5,
+          detail: 'Redeploy Modal worker (git pull && .venv/bin/modal deploy backends/modal_worker.py) to enable 1-click pre-training.',
+        };
+        updateModalStatus();
+        return;
+      }
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.pretrain) {
+        state.pretrainStatus = data.pretrain;
+        updateModalStatus();
+        if (data.pretrain.state === 'queued' || data.pretrain.state === 'running') {
+          clearPretrainPoll();
+          state.pretrainPollTimerId = setTimeout(refreshPretrainStatus, 5000);
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function triggerModalPretrain() {
+    if (!isModalReady() || state.pretrainSubmitting) return;
+    const errEl = document.getElementById('modalError');
+    if (errEl) {
+      errEl.hidden = true;
+      errEl.textContent = '';
+    }
+    state.pretrainSubmitting = true;
+    updateModalStatus();
+
+    const st = state.pretrainStatus;
+    const doneCount = st && Array.isArray(st.profiles_completed) ? st.profiles_completed.length : 0;
+    const totalCount = st && st.profiles_total ? st.profiles_total : 5;
+    const force = doneCount >= totalCount;
+
+    try {
+      const res = await fetch(buildEndpointRouteUrl(state.modalEndpoint, '/pretrain'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + state.modalPasskey,
+        },
+        body: JSON.stringify({ force: force }),
+      });
+      state.pretrainSubmitting = false;
+      if (res.status === 401 || res.status === 403) {
+        state.modalAuthError = true;
+        openModalPopover('Invalid passkey.', false);
+        return;
+      }
+      if (res.status === 404) {
+        openModalPopover('Run git pull && .venv/bin/modal deploy backends/modal_worker.py first.', false);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        openModalPopover((data && (data.error || data.detail)) || 'Could not start pre-training (' + res.status + ').', false);
+        return;
+      }
+      if (data.pretrain) {
+        state.pretrainStatus = data.pretrain;
+      }
+      updateModalStatus();
+      clearPretrainPoll();
+      state.pretrainPollTimerId = setTimeout(refreshPretrainStatus, 3500);
+    } catch (_) {
+      state.pretrainSubmitting = false;
+      openModalPopover('Could not reach Modal endpoint.', false);
+    }
+  }
 
   function unlockLaneAudioGesture() {
     const laneAudioEl = document.getElementById('laneAudioPlayer');
@@ -1766,12 +1917,20 @@
       }
 
       const data = await res.json();
+      if (data && Array.isArray(data.profiles_ready)) {
+        state.pretrainStatus = Object.assign({}, state.pretrainStatus || {}, {
+          profiles_completed: data.profiles_ready,
+          profiles_total: 5,
+        });
+      }
       const nextResults = {};
       if (data && Array.isArray(data.lanes)) {
         data.lanes.forEach((item) => {
           if (item && item.lane_id) {
             const wavSec = parseWavDataUriDurationSec(item.audio_url);
-            item.actual_duration_sec = wavSec > 0 ? wavSec : 0;
+            item.actual_duration_sec = wavSec > 0
+              ? wavSec
+              : (data && Array.isArray(data.profiles_ready) && typeof item.duration_sec === 'number' ? item.duration_sec : 0);
             nextResults[item.lane_id] = item;
             if (!wavSec && item.audio_url) {
               probeExactAudioDurationSec(item.audio_url).then((measured) => {
@@ -1886,12 +2045,17 @@
       const shouldRun = state.pendingGenerateAfterSave;
       closeModalPopover();
       updateModalStatus();
+      refreshPretrainStatus();
       if (shouldRun) {
         runModalGeneration();
       }
     }
 
     modalSaveBtn.addEventListener('click', saveModalCredentials);
+    const pretrainBtn = document.getElementById('pretrainTriggerBtn');
+    if (pretrainBtn) {
+      pretrainBtn.addEventListener('click', triggerModalPretrain);
+    }
     [epInput, pkInput].forEach((inp) => {
       inp.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
@@ -1902,10 +2066,12 @@
     });
 
     modalClearBtn.addEventListener('click', () => {
+      clearPretrainPoll();
       state.modalEndpoint = '';
       state.modalPasskey = '';
       state.modalErrorText = '';
       state.modalAuthError = false;
+      state.pretrainStatus = null;
       try {
         localStorage.removeItem(LS_ENDPOINT_KEY);
         localStorage.removeItem(LS_PASSKEY_KEY);
@@ -2309,5 +2475,8 @@
     renderTrackList();
     renderStage();
     wireControls();
+    if (isModalReady()) {
+      refreshPretrainStatus();
+    }
   });
 })();

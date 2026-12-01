@@ -339,6 +339,50 @@ def build_manifest(music_map_dir: Path) -> dict:
         })
 
     default_enabled_count = sum(1 for t in picker_tracks if t["default_in_picker"])
+
+    # 4. Complete 52-track training catalog (every track_id referenced across all 5 lora_slices,
+    # with verified public full-length stream_url on BillTribble/music-map GitHub Releases).
+    all_slice_track_ids = sorted({tid for sl in lora_slices for tid in sl["track_ids"]})
+    training_tracks: list[dict] = []
+    for tid in all_slice_track_ids:
+        lookup_id = FLOWING_WAVE_27_MASTER["music_map_id"] if tid == "flowing_wave_27" else tid
+        raw_t = by_id[lookup_id]
+        album_override = None
+        if tid == "flowing_wave_27":
+            album_override = FLOWING_WAVE_27_MASTER["album"]
+        elif tid in EXTRA_CORE_SINGLES:
+            album_override = EXTRA_CORE_SINGLES[tid]["album"]
+        ser = serialize_track(raw_t, rc_mod, album_override=album_override)
+        if tid == "flowing_wave_27":
+            ser["id"] = "flowing_wave_27"
+            ser["title"] = FLOWING_WAVE_27_MASTER["title"]
+            ser["duration_sec"] = FLOWING_WAVE_27_MASTER["duration_sec"]
+            ser["duration_label"] = fmt_mmss(FLOWING_WAVE_27_MASTER["duration_sec"])
+        caption_parts = [
+            ser["album"],
+            ser["cluster_label"],
+            ser["rhythm_tag"],
+            ser["harmony_tag"],
+            ", ".join(ser["style_tags"][:6]),
+            f"{int(round(ser['bpm']))} BPM",
+        ]
+        if ser["key_label"]:
+            caption_parts.append(ser["key_label"])
+        caption = ", ".join(p for p in caption_parts if p)
+        training_tracks.append({
+            "id": tid,
+            "music_map_id": lookup_id,
+            "title": ser["title"],
+            "album": ser["album"],
+            "duration_sec": ser["duration_sec"],
+            "bpm": ser["bpm"],
+            "key_label": ser["key_label"],
+            "style_tags": ser["style_tags"],
+            "stream_url": ser["stream_url"],
+            "preview_url": ser["preview_url"],
+            "caption": caption,
+        })
+
     prompt_presets = [
         {
             "id": "psychedailies_breaks",
@@ -405,6 +449,7 @@ def build_manifest(music_map_dir: Path) -> dict:
         "extra_core_singles": EXTRA_CORE_SINGLES,
         "picker_albums": picker_albums,
         "picker_tracks": picker_tracks,
+        "training_tracks": training_tracks,
         "prompt_presets": prompt_presets,
         "gpu_backends": gpu_backends,
         "lora_slices": lora_slices,

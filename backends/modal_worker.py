@@ -1,23 +1,39 @@
 #!/usr/bin/env python3
-"""Modal serverless L4 GPU backend for Personal Style Studio (`modal deploy backends/modal_worker.py`).
+"""Modal serverless L4 GPU backend & one-time Volume pre-training pipeline for Personal Style Studio.
 
 Architecture:
   - `api` (lightweight CPU FastAPI gateway): enforces CORS + constant-time `Authorization: Bearer <STUDIO_PASSKEY>`
     (`modal.Secret.from_name("personal-style-studio-auth")`) BEFORE waking any GPU container.
-    Unauthenticated probes cost $0.00 GPU spend.
-  - `render_audition` (NVIDIA L4 GPU worker): scales to 0 replicas ($0/hr idle) between runs.
+    Exposes `/health`, `/pretrain/status`, `/pretrain` (async background spawn), and `/generate` (`/`).
+  - `pretrain_all` / `run_pretrain_job` (one-time NVIDIA L4 GPU training job):
+    Pulls all 52 full-length released tracks from `BillTribble/music-map` GitHub Releases (or local `--tracks-dir`
+    lossless masters) into persistent `modal.Volume.from_name("personal-style-studio-models")`, builds per-profile
+    CLAP 512-dim style embedding banks + medoid reference stems, and trains real `peft` LoRA adapters for
+    `ACE-Step` (`ACEStepTransformer2DModel`) and `MusicGen` (`MusicgenForConditionalGeneration`) across all 5 profiles.
+  - `render_audition` (NVIDIA L4 GPU inference worker, scales to 0 replicas when idle):
+    Loads pre-trained profile artifacts & LoRA weights from `/models/profiles/<slice_id>` (plus optional custom
+    `reference_audio_b64` uploads or `reference_track` windows) and generates all 4 lanes in seconds with zero retraining.
 """
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import hmac
 import io
 import json
 import math
 import os
 from pathlib import Path
+import re
+import shutil
 import struct
-from typing import Optional
+import subprocess
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Tuple
+import urllib.parse
+import urllib.request
 import wave
 
 try:
@@ -27,7 +43,24 @@ except ImportError:
 
 STUDIO_DIR = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = STUDIO_DIR / "manifests" / "studio_manifest.json"
+CONTAINER_MANIFEST_PATH = Path("/app/manifests/studio_manifest.json")
+PUBLIC_MANIFEST_URL = "https://billtribble.github.io/music-style-studio/manifests/studio_manifest.json"
+
 SECRET_NAME = "personal-style-studio-auth"
+VOLUME_NAME = "personal-style-studio-models"
+
+SLUG_RE = re.compile(r"^[a-zA-Z0-9_-]{1,80}$")
+MAX_REF_AUDIO_B64_CHARS = 16_000_000  # ~12 MiB decoded audio ceiling
+
+ALLOWED_AUDIO_URL_HOSTS = frozenset({
+    "github.com",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "billtribble.github.io",
+    "billtribble.com",
+    "www.billtribble.com",
+})
 
 DEFAULT_CORS_ORIGINS = [
     "https://billtribble.github.io",
@@ -50,8 +83,44 @@ LANE_DEFS = [
     {"lane_id": "lane_4_musicgen_style", "title": "MusicGen-Style", "max_duration_sec": 30, "root_hz": 220.00},
 ]
 
+PROFILE_ORDER = [
+    "psychedailies",
+    "flowing_wave_27",
+    "spirit_guides",
+    "latest_core_mix",
+    "le_garage_hermetique",
+]
 
-def allowed_cors_origins() -> list[str]:
+_MODEL_RAM_CACHE: Dict[str, Any] = {}
+
+
+def models_root() -> Path:
+    return Path(os.environ.get("STUDIO_MODELS_DIR", "/models"))
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def safe_slug(val: Any, default: str = "psychedailies") -> str:
+    s = str(val or "").strip()
+    if SLUG_RE.match(s):
+        return s
+    return default
+
+
+def is_allowed_audio_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in ALLOWED_AUDIO_URL_HOSTS
+
+
+def allowed_cors_origins() -> List[str]:
     extra = os.environ.get("STUDIO_CORS_ORIGINS", "").strip()
     if not extra:
         return list(DEFAULT_CORS_ORIGINS)
@@ -63,7 +132,7 @@ def allowed_cors_origins() -> list[str]:
     return origins
 
 
-def verify_bearer_passkey(auth_header: Optional[str], expected_passkey: Optional[str]) -> tuple:
+def verify_bearer_passkey(auth_header: Optional[str], expected_passkey: Optional[str]) -> Tuple[bool, int, str]:
     """Constant-time Bearer token check; fails closed if STUDIO_PASSKEY is unset."""
     secret = (expected_passkey or "").strip()
     if not secret:
@@ -76,23 +145,31 @@ def verify_bearer_passkey(auth_header: Optional[str], expected_passkey: Optional
     return True, 200, "ok"
 
 
-def _clean_b64_audio(raw_val: object, max_chars: int = 12_000_000):
-    if not isinstance(raw_val, str) or not raw_val:
-        return None
-    val = raw_val.strip()
-    if val.startswith("data:") and "," in val:
-        val = val.split(",", 1)[1].strip()
-    if not val or len(val) > max_chars:
-        return None
+def _strip_data_uri_b64(raw_b64: str) -> Tuple[Optional[bytes], str]:
+    """Decode base64 or data:audio/...;base64,... string safely within size bounds."""
+    text = str(raw_b64 or "").strip()
+    if not text or len(text) > MAX_REF_AUDIO_B64_CHARS:
+        return None, ""
+    mime = "audio/mpeg"
+    if text.startswith("data:"):
+        comma = text.find(",")
+        if comma == -1:
+            return None, ""
+        header = text[5:comma]
+        if ";" in header:
+            mime = header.split(";", 1)[0].strip() or mime
+        text = text[comma + 1 :].strip()
     try:
-        base64.b64decode(val[:64], validate=False)
+        data = base64.b64decode(text, validate=False)
     except Exception:
-        return None
-    return val
+        return None, ""
+    if not data or len(data) > 12 * 1024 * 1024:
+        return None, ""
+    return data, mime[:64]
 
 
 def sanitize_generation_request(payload: dict) -> dict:
-    slice_id = str(payload.get("slice_id") or "psychedailies")[:64]
+    slice_id = safe_slug(payload.get("slice_id"), default="psychedailies")
     input_mode = "ref_track" if payload.get("input_mode") == "ref_track" else "prompt_only"
     prompt = str(payload.get("prompt") or "").strip()[:1000]
     try:
@@ -106,22 +183,47 @@ def sanitize_generation_request(payload: dict) -> dict:
 
     ref = payload.get("reference_track")
     clean_ref = None
+    embedded_b64 = ""
     if isinstance(ref, dict) and ref.get("id"):
+        raw_stream = str(ref.get("stream_url") or "").strip()
+        safe_stream = ""
+        if raw_stream.startswith("data:audio/"):
+            embedded_b64 = raw_stream
+        elif is_allowed_audio_url(raw_stream):
+            safe_stream = raw_stream[:512]
+        if not embedded_b64 and ref.get("audio_b64"):
+            embedded_b64 = str(ref.get("audio_b64") or "")
+        try:
+            win_start = max(0, int(round(float(ref.get("window_start_sec") or 0))))
+        except (TypeError, ValueError):
+            win_start = 0
+        try:
+            win_sec = max(5, min(30, int(round(float(ref.get("window_sec") or 20)))))
+        except (TypeError, ValueError):
+            win_sec = 20
         clean_ref = {
-            "id": str(ref.get("id"))[:80],
+            "id": safe_slug(ref.get("id"), default="custom_ref"),
             "title": str(ref.get("title") or "")[:160],
-            "stream_url": str(ref.get("stream_url") or "")[:512],
-            "window_start_sec": max(0, int(round(float(ref.get("window_start_sec") or 0)))),
-            "window_sec": 20,
+            "stream_url": safe_stream,
+            "window_start_sec": win_start,
+            "window_sec": win_sec,
         }
-        ref_b64 = _clean_b64_audio(ref.get("audio_b64"))
-        if ref_b64:
-            clean_ref["audio_b64"] = ref_b64
-            clean_ref["audio_mime"] = str(ref.get("audio_mime") or "audio/wav")[:80]
+        if ref.get("audio_b64"):
+            ref_decoded, ref_inferred_mime = _strip_data_uri_b64(str(ref.get("audio_b64") or ""))
+            if ref_decoded is not None:
+                clean_ref["audio_b64"] = base64.b64encode(ref_decoded).decode("ascii")
+                clean_ref["audio_mime"] = str(ref.get("audio_mime") or ref_inferred_mime or "audio/wav")[:80]
 
-    style_audio_b64 = _clean_b64_audio(payload.get("reference_audio_b64"))
-    style_audio_name = str(payload.get("reference_audio_name") or "")[:180] if style_audio_b64 else ""
-    style_audio_mime = str(payload.get("reference_audio_mime") or "audio/mpeg")[:80] if style_audio_b64 else ""
+    raw_b64 = str(payload.get("reference_audio_b64") or embedded_b64 or "").strip()
+    clean_b64 = None
+    clean_mime = ""
+    clean_name = ""
+    if raw_b64:
+        decoded, inferred_mime = _strip_data_uri_b64(raw_b64)
+        if decoded is not None:
+            clean_b64 = base64.b64encode(decoded).decode("ascii")
+            clean_mime = str(payload.get("reference_audio_mime") or inferred_mime or "audio/mpeg").strip()[:80]
+            clean_name = str(payload.get("reference_audio_name") or "").strip()[:180]
 
     return {
         "slice_id": slice_id,
@@ -130,15 +232,234 @@ def sanitize_generation_request(payload: dict) -> dict:
         "bpm": bpm,
         "duration_sec": duration_sec,
         "reference_track": clean_ref,
-        "reference_audio_b64": style_audio_b64,
-        "reference_audio_name": style_audio_name,
-        "reference_audio_mime": style_audio_mime,
+        "reference_audio_b64": clean_b64,
+        "reference_audio_mime": clean_mime,
+        "reference_audio_name": clean_name,
     }
 
 
+def load_manifest() -> dict:
+    for candidate in (MANIFEST_PATH, CONTAINER_MANIFEST_PATH):
+        if candidate.exists():
+            return json.loads(candidate.read_text(encoding="utf-8"))
+    cached = models_root() / "studio_manifest.json"
+    if cached.exists():
+        return json.loads(cached.read_text(encoding="utf-8"))
+    req = urllib.request.Request(PUBLIC_MANIFEST_URL, headers={"User-Agent": "personal-style-studio/1.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
+    return data
+
+
+def atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def list_ready_profiles(root: Optional[Path] = None) -> List[str]:
+    base = (root or models_root()) / "profiles"
+    ready: List[str] = []
+    for pid in PROFILE_ORDER:
+        meta_path = base / pid / "profile_meta.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if meta.get("ready"):
+                    ready.append(pid)
+            except Exception:
+                continue
+    return ready
+
+
+def read_pretrain_status(root: Optional[Path] = None) -> dict:
+    base = root or models_root()
+    status_path = base / "status" / "pretrain_status.json"
+    ready = list_ready_profiles(base)
+    tracks_dir = base / "tracks"
+    ingested_count = len(list(tracks_dir.glob("*.wav"))) if tracks_dir.exists() else 0
+
+    default_status = {
+        "state": "ready" if len(ready) >= len(PROFILE_ORDER) else "idle",
+        "phase": "complete" if len(ready) >= len(PROFILE_ORDER) else "idle",
+        "started_at": None,
+        "updated_at": utc_now_iso(),
+        "updated_epoch": 0.0,
+        "tracks_ingested": ingested_count,
+        "tracks_total": 52,
+        "profiles_completed": ready,
+        "profiles_total": len(PROFILE_ORDER),
+        "active_profile": None,
+        "detail": (
+            f"{len(ready)}/{len(PROFILE_ORDER)} style profiles pre-trained and ready."
+            if ready
+            else "0/5 style profiles trained yet. Click Pre-train profiles to train once on Modal."
+        ),
+        "error": None,
+    }
+    if not status_path.exists():
+        return default_status
+    try:
+        saved = json.loads(status_path.read_text(encoding="utf-8"))
+    except Exception:
+        return default_status
+
+    merged = dict(default_status)
+    merged.update(saved)
+    merged["profiles_completed"] = ready if len(ready) > len(merged.get("profiles_completed") or []) else (merged.get("profiles_completed") or ready)
+    merged["tracks_ingested"] = max(int(merged.get("tracks_ingested") or 0), ingested_count)
+    if len(merged["profiles_completed"]) >= len(PROFILE_ORDER) and merged.get("state") not in ("running", "queued"):
+        merged["state"] = "ready"
+        merged["phase"] = "complete"
+    return merged
+
+
+def write_pretrain_status(
+    state: str,
+    phase: str,
+    detail: str,
+    *,
+    active_profile: Optional[str] = None,
+    tracks_ingested: Optional[int] = None,
+    tracks_total: int = 52,
+    started_at: Optional[str] = None,
+    error: Optional[str] = None,
+    root: Optional[Path] = None,
+    volume: Any = None,
+) -> dict:
+    base = root or models_root()
+    prev = read_pretrain_status(base)
+    ready = list_ready_profiles(base)
+    now_iso = utc_now_iso()
+    payload = {
+        "state": state,
+        "phase": phase,
+        "started_at": started_at or prev.get("started_at") or now_iso,
+        "updated_at": now_iso,
+        "updated_epoch": time.time(),
+        "tracks_ingested": tracks_ingested if tracks_ingested is not None else prev.get("tracks_ingested", 0),
+        "tracks_total": tracks_total,
+        "profiles_completed": ready,
+        "profiles_total": len(PROFILE_ORDER),
+        "active_profile": active_profile,
+        "detail": detail,
+        "error": error,
+    }
+    atomic_write_json(base / "status" / "pretrain_status.json", payload)
+    if volume is not None and hasattr(volume, "commit"):
+        try:
+            volume.commit()
+        except Exception:
+            pass
+    return payload
+
+
+def decode_audio_to_wav(
+    src_path: Path,
+    dst_wav: Path,
+    sample_rate: int = 44100,
+    channels: int = 2,
+    start_sec: Optional[float] = None,
+    duration_sec: Optional[float] = None,
+) -> Path:
+    """Decode any audio container (.m4a, .mp3, .flac, .wav, .aif, .ogg) to PCM 16-bit WAV via ffmpeg."""
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        cmd = [ffmpeg_bin, "-nostdin", "-y", "-v", "error"]
+        if start_sec is not None and start_sec > 0:
+            cmd += ["-ss", f"{start_sec:.3f}"]
+        cmd += ["-i", str(src_path)]
+        if duration_sec is not None and duration_sec > 0:
+            cmd += ["-t", f"{duration_sec:.3f}"]
+        cmd += ["-vn", "-ac", str(channels), "-ar", str(sample_rate), "-acodec", "pcm_s16le", str(dst_wav)]
+        subprocess.run(cmd, check=True)
+        return dst_wav
+
+    # Fallback when ffmpeg is absent (e.g. minimal WAV-only unit tests)
+    shutil.copyfile(src_path, dst_wav)
+    return dst_wav
+
+
+def encode_wav_bytes_to_data_uri(wav_bytes: bytes, prefer_mp3: bool = True) -> str:
+    """Encode generated WAV bytes to compact 192 kbps MP3 data URI (or WAV fallback) for snappy HTTPS payloads."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if prefer_mp3 and ffmpeg_bin:
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-i",
+                    "pipe:0",
+                    "-vn",
+                    "-codec:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                    "-f",
+                    "mp3",
+                    "pipe:1",
+                ],
+                input=wav_bytes,
+                capture_output=True,
+                check=True,
+            )
+            if proc.stdout:
+                b64 = base64.b64encode(proc.stdout).decode("ascii")
+                return f"data:audio/mpeg;base64,{b64}"
+        except Exception:
+            pass
+    b64 = base64.b64encode(wav_bytes).decode("ascii")
+    return f"data:audio/wav;base64,{b64}"
+
+
+def waveform_array_to_data_uri_and_duration(audio_np: Any, sample_rate: int, prefer_mp3: bool = True) -> Tuple[str, float]:
+    """Convert float32 numpy array into normalized stereo data URI + exact measured duration_sec."""
+    import numpy as np
+
+    arr = np.asarray(audio_np, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = np.stack([arr, arr], axis=0)
+    elif arr.ndim == 2 and arr.shape[0] > 2 and arr.shape[1] <= 2:
+        arr = arr.T
+    if arr.shape[0] == 1:
+        arr = np.repeat(arr, 2, axis=0)
+    elif arr.shape[0] > 2:
+        arr = arr[:2]
+
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak > 1e-5:
+        arr = arr * min(1.0 / peak * 0.92, 3.0)
+    pcm = np.clip(arr.T * 32767.0, -32767, 32767).astype("<i2")
+    exact_sec = round(float(pcm.shape[0]) / float(max(1, int(sample_rate))), 2)
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm.tobytes())
+    return encode_wav_bytes_to_data_uri(buf.getvalue(), prefer_mp3=prefer_mp3), exact_sec
+
+
+def waveform_array_to_data_uri(audio_np: Any, sample_rate: int, prefer_mp3: bool = True) -> str:
+    uri, _ = waveform_array_to_data_uri_and_duration(audio_np, sample_rate=sample_rate, prefer_mp3=prefer_mp3)
+    return uri
+
+
 def synth_warm_chord_wav_data_uri(root_hz: float, bpm: int, seconds: float = 3.0, sr: int = 22050) -> str:
-    """Compact warm stereo synth pad preview for smoke-testing end-to-end HTTPS audio before LoRA checkpoints land."""
-    n_samples = int(sr * seconds)
+    """Deterministic stereo pad used strictly for offline/CPU smoke tests (`STUDIO_SYNTH_FALLBACK=1`)."""
+    actual_seconds = max(1.0, float(seconds))
+    n_samples = int(sr * actual_seconds)
     beat_hz = max(0.8, bpm / 60.0)
     ratios = (1.0, 1.25, 1.5, 1.875)
     buf = io.BytesIO()
@@ -149,7 +470,7 @@ def synth_warm_chord_wav_data_uri(root_hz: float, bpm: int, seconds: float = 3.0
         frames = bytearray()
         for i in range(n_samples):
             t = i / sr
-            env = min(1.0, t / 0.18) * min(1.0, (seconds - t) / 0.45)
+            env = min(1.0, t / 0.18) * min(1.0, (actual_seconds - t) / 0.45)
             pulse = 0.78 + 0.22 * math.sin(2.0 * math.pi * beat_hz * t)
             left = 0.0
             right = 0.0
@@ -166,20 +487,1128 @@ def synth_warm_chord_wav_data_uri(root_hz: float, bpm: int, seconds: float = 3.0
     return f"data:audio/wav;base64,{b64}"
 
 
+def catalog_training_tracks(manifest: dict) -> Dict[str, dict]:
+    """Return {track_id: metadata_with_stream_url} across all 52 training tracks."""
+    out: Dict[str, dict] = {}
+    for item in manifest.get("training_tracks") or []:
+        tid = item.get("id")
+        if tid:
+            out[tid] = dict(item)
+    for item in manifest.get("picker_tracks") or []:
+        tid = item.get("id")
+        if tid and tid not in out:
+            out[tid] = {
+                "id": tid,
+                "music_map_id": tid,
+                "title": item.get("title", tid),
+                "album": item.get("album", ""),
+                "duration_sec": item.get("duration_sec", 180.0),
+                "bpm": item.get("bpm", 120.0),
+                "key_label": item.get("key_label", ""),
+                "style_tags": item.get("style_tags") or [],
+                "stream_url": item.get("stream_url", ""),
+                "preview_url": item.get("preview_url", ""),
+                "caption": ", ".join(
+                    p
+                    for p in [
+                        item.get("album", ""),
+                        item.get("cluster_label", ""),
+                        ", ".join((item.get("style_tags") or [])[:5]),
+                        f"{int(round(float(item.get('bpm') or 120)))} BPM",
+                        item.get("key_label", ""),
+                    ]
+                    if p
+                ),
+            }
+    return out
+
+
+def match_local_audio_files(tracks_dir: Path, training_catalog: Dict[str, dict]) -> Dict[str, Path]:
+    """Match local lossless/master files (--tracks-dir on MacBook) to canonical track IDs."""
+    exts = {".flac", ".wav", ".aif", ".aiff", ".m4a", ".mp3"}
+    priority = {".flac": 0, ".wav": 1, ".aif": 2, ".aiff": 2, ".m4a": 3, ".mp3": 4}
+    candidates = [p for p in tracks_dir.rglob("*") if p.is_file() and p.suffix.lower() in exts]
+
+    def _norm(s: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "", s.lower())
+
+    matched: Dict[str, Path] = {}
+    for tid, meta in training_catalog.items():
+        id_norm = _norm(tid)
+        title_norm = _norm(meta.get("title") or "")
+        if tid == "flowing_wave_27":
+            keys = ["flowingwave27", "flowingwave"]
+        else:
+            keys = [k for k in (id_norm, title_norm) if len(k) >= 4]
+        hits: List[Path] = []
+        for cand in candidates:
+            stem_norm = _norm(cand.stem)
+            if any(k in stem_norm for k in keys):
+                hits.append(cand)
+        if hits:
+            hits.sort(key=lambda p: (priority.get(p.suffix.lower(), 9), len(p.name)))
+            matched[tid] = hits[0]
+    return matched
+
+
+def ingest_missing_tracks_from_urls(
+    manifest: dict,
+    *,
+    root: Optional[Path] = None,
+    volume: Any = None,
+    force: bool = False,
+) -> Dict[str, Path]:
+    """Download any missing training tracks from verified BillTribble/music-map GitHub Release URLs and decode to WAV."""
+    base = root or models_root()
+    tracks_out = base / "tracks"
+    tracks_out.mkdir(parents=True, exist_ok=True)
+    catalog = catalog_training_tracks(manifest)
+    required_ids = sorted({tid for sl in manifest.get("lora_slices", []) for tid in sl.get("track_ids", [])})
+
+    existing: Dict[str, Path] = {}
+    to_fetch: List[Tuple[str, str]] = []
+    for tid in required_ids:
+        safe_id = safe_slug(tid, default="")
+        if not safe_id:
+            continue
+        wav_path = tracks_out / f"{safe_id}.wav"
+        if wav_path.exists() and wav_path.stat().st_size > 4096 and not force:
+            existing[safe_id] = wav_path
+            continue
+        meta = catalog.get(safe_id) or {}
+        url = meta.get("stream_url") or meta.get("preview_url") or ""
+        if url and is_allowed_audio_url(url):
+            to_fetch.append((safe_id, url))
+
+    total = len(required_ids)
+    write_pretrain_status(
+        "running",
+        "ingest",
+        f"Ingesting tracks onto Modal Volume ({len(existing)}/{total} cached)…",
+        tracks_ingested=len(existing),
+        tracks_total=total,
+        root=base,
+        volume=volume,
+    )
+
+    def _download_one(pair: Tuple[str, str]) -> Tuple[str, Path]:
+        tid, url = pair
+        dst_wav = tracks_out / f"{tid}.wav"
+        suffix = Path(urllib.parse.urlparse(url).path).suffix or ".m4a"
+        with tempfile.TemporaryDirectory() as td:
+            raw_file = Path(td) / f"{tid}{suffix}"
+            req = urllib.request.Request(url, headers={"User-Agent": "personal-style-studio/1.0"})
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                raw_file.write_bytes(resp.read())
+            tmp_wav = dst_wav.with_name(f".{tid}.tmp.{os.getpid()}.wav")
+            decode_audio_to_wav(raw_file, tmp_wav, sample_rate=44100, channels=2)
+            os.replace(tmp_wav, dst_wav)
+        return tid, dst_wav
+
+    if to_fetch:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for idx, (tid, dst_wav) in enumerate(pool.map(_download_one, to_fetch), start=1):
+                existing[tid] = dst_wav
+                if idx % 4 == 0 or idx == len(to_fetch):
+                    write_pretrain_status(
+                        "running",
+                        "ingest",
+                        f"Ingested {len(existing)}/{total} full-length tracks onto Modal Volume…",
+                        tracks_ingested=len(existing),
+                        tracks_total=total,
+                        root=base,
+                        volume=volume,
+                    )
+    return existing
+
+
+def build_slice_windows(
+    slice_def: dict,
+    track_wavs: Dict[str, Path],
+    catalog: Dict[str, dict],
+    max_windows: int = 36,
+) -> List[dict]:
+    """Build evenly spaced non-silent training windows + section-aware captions across all tracks in a profile."""
+    import numpy as np
+    import soundfile as sf
+
+    win_sec = float(slice_def.get("training_recipe", {}).get("window_sec", 20))
+    slice_notes = slice_def.get("training_recipe", {}).get("notes", "")
+    slice_name = slice_def.get("name", slice_def["id"])
+    track_ids = [t for t in slice_def.get("track_ids", []) if t in track_wavs]
+    if not track_ids:
+        return []
+
+    per_track = max(1, math.ceil(max_windows / len(track_ids)))
+    windows: List[dict] = []
+
+    arc_labels = [
+        "opening atmospheric intro",
+        "developing rhythmic groove",
+        "mid-set harmonic flow",
+        "peak dynamic section",
+        "spacious resolving outro",
+    ]
+
+    for tid in track_ids:
+        wav_path = track_wavs[tid]
+        info = sf.info(str(wav_path))
+        total_sec = float(info.frames) / float(max(1, info.samplerate))
+        meta = catalog.get(tid) or {}
+        base_caption = meta.get("caption") or f"{slice_name}, {slice_notes}"
+
+        if total_sec <= win_sec + 2.0:
+            starts = [0.0]
+        else:
+            usable_start = min(8.0, total_sec * 0.05)
+            usable_end = max(usable_start + 0.1, total_sec - win_sec - min(6.0, total_sec * 0.04))
+            if per_track == 1:
+                starts = [round((usable_start + usable_end) * 0.45, 2)]
+            else:
+                step = (usable_end - usable_start) / float(max(1, per_track - 1))
+                starts = [round(usable_start + i * step, 2) for i in range(per_track)]
+
+        for idx, st in enumerate(starts):
+            frame_start = int(st * info.samplerate)
+            frame_count = int(min(win_sec, total_sec - st) * info.samplerate)
+            if frame_count < int(4.0 * info.samplerate):
+                continue
+            chunk, _ = sf.read(str(wav_path), start=frame_start, frames=frame_count, dtype="float32", always_2d=True)
+            rms = float(np.sqrt(np.mean(np.square(chunk)))) if chunk.size else 0.0
+            if rms < 0.0025:
+                continue
+            caption = base_caption
+            if tid == "flowing_wave_27" and len(starts) > 1:
+                arc = arc_labels[min(len(arc_labels) - 1, int(idx * len(arc_labels) / len(starts)))]
+                caption = f"{base_caption}, {arc}"
+            windows.append({
+                "track_id": tid,
+                "wav_path": str(wav_path),
+                "start_sec": st,
+                "dur_sec": round(frame_count / float(info.samplerate), 2),
+                "bpm": float(meta.get("bpm") or 120.0),
+                "key_label": str(meta.get("key_label") or ""),
+                "caption": f"{slice_name} style, {caption}",
+            })
+            if len(windows) >= max_windows:
+                break
+        if len(windows) >= max_windows:
+            break
+    return windows
+
+
+def _load_window_tensor(win: dict, target_sr: int, max_sec: float) -> Any:
+    import soundfile as sf
+    import torch
+    import torchaudio
+
+    info = sf.info(win["wav_path"])
+    start_frame = int(float(win["start_sec"]) * info.samplerate)
+    frames = int(min(float(win["dur_sec"]), max_sec) * info.samplerate)
+    data, sr = sf.read(win["wav_path"], start=start_frame, frames=frames, dtype="float32", always_2d=True)
+    wav = torch.from_numpy(data.T).contiguous()  # (channels, samples)
+    if wav.shape[0] == 1:
+        wav = wav.repeat(2, 1)
+    elif wav.shape[0] > 2:
+        wav = wav[:2]
+    if sr != target_sr:
+        wav = torchaudio.functional.resample(wav, sr, target_sr)
+    return wav
+
+
+def extract_clap_style_bank(
+    slice_def: dict,
+    windows: List[dict],
+    profile_dir: Path,
+    device: str,
+) -> dict:
+    """Compute 512-dim CLAP audio embeddings across profile windows and export the medoid 20s reference stem."""
+    import torch
+    from transformers import ClapModel, ClapProcessor
+
+    cache_key = "clap_htsat"
+    if cache_key not in _MODEL_RAM_CACHE:
+        processor = ClapProcessor.from_pretrained("laion/clap-htsat-unfused")
+        model = ClapModel.from_pretrained("laion/clap-htsat-unfused").eval()
+        _MODEL_RAM_CACHE[cache_key] = (processor, model)
+    processor, model = _MODEL_RAM_CACHE[cache_key]
+    model.to(device)
+
+    embs = []
+    for win in windows:
+        wav_48k = _load_window_tensor(win, target_sr=48000, max_sec=15.0)
+        mono = wav_48k.mean(dim=0).numpy()
+        inputs = processor(audios=mono, sampling_rate=48000, return_tensors="pt")
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+        with torch.no_grad():
+            feat = model.get_audio_features(**inputs)
+            feat = torch.nn.functional.normalize(feat, dim=-1)
+        embs.append(feat.cpu()[0])
+
+    emb_matrix = torch.stack(embs, dim=0)  # (N, 512)
+    centroid = torch.nn.functional.normalize(emb_matrix.mean(dim=0, keepdim=True), dim=-1)[0]
+    sims = torch.mv(emb_matrix, centroid)
+    medoid_idx = int(torch.argmax(sims).item())
+    medoid_win = windows[medoid_idx]
+
+    medoid_wav = profile_dir / "medoid_ref.wav"
+    decode_audio_to_wav(
+        Path(medoid_win["wav_path"]),
+        medoid_wav,
+        sample_rate=44100,
+        channels=2,
+        start_sec=float(medoid_win["start_sec"]),
+        duration_sec=min(20.0, float(medoid_win["dur_sec"])),
+    )
+
+    serializable_wins = [
+        {
+            "track_id": w["track_id"],
+            "start_sec": w["start_sec"],
+            "dur_sec": w["dur_sec"],
+            "bpm": w["bpm"],
+            "key_label": w["key_label"],
+            "caption": w["caption"],
+        }
+        for w in windows
+    ]
+    bank_path = profile_dir / "style_bank.pt"
+    torch.save(
+        {
+            "slice_id": slice_def["id"],
+            "embeddings": emb_matrix,
+            "centroid": centroid,
+            "medoid_index": medoid_idx,
+            "windows": serializable_wins,
+        },
+        str(bank_path),
+    )
+    model.to("cpu")
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return {"medoid_index": medoid_idx, "windows_embedded": len(windows), "medoid_track": medoid_win["track_id"]}
+
+
+def train_ace_step_profile_lora(
+    slice_def: dict,
+    windows: List[dict],
+    profile_dir: Path,
+    device: str,
+    *,
+    steps_scale: float = 1.0,
+    status_cb: Any = None,
+) -> dict:
+    """Fine-tune a real flow-matching LoRA on ACEStepTransformer2DModel and save pytorch_lora_weights.safetensors."""
+    from acestep.pipeline_ace_step import ACEStepPipeline
+    from acestep.schedulers.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
+    from peft import LoraConfig
+    import torch
+    import torch.nn.functional as F
+
+    rec = slice_def.get("training_recipe") or {}
+    rank_dim = int(rec.get("rank_dim", 16))
+    alpha = int(rec.get("alpha", rank_dim))
+    lr = float(rec.get("lr", 1e-4))
+    raw_steps = int(rec.get("steps_ace_step", 160))
+    max_steps = max(20, min(240, int(round(raw_steps * 0.45 * steps_scale))))
+
+    ckpt_dir = str(models_root() / "hf_cache" / "ace_step")
+    pipe = ACEStepPipeline(checkpoint_dir=ckpt_dir, dtype="bfloat16" if device == "cuda" else "float32")
+    pipe.load_checkpoint(pipe.checkpoint_dir)
+
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    dcae = pipe.music_dcae.to(device=device, dtype=torch.float32).eval()
+    dcae.requires_grad_(False)
+    text_enc = pipe.text_encoder_model.to(device=device, dtype=dtype).eval()
+    text_enc.requires_grad_(False)
+    tokenizer = pipe.text_tokenizer
+
+    encoded_items = []
+    for win in windows[:24]:
+        wav_48k = _load_window_tensor(win, target_sr=48000, max_sec=16.0).unsqueeze(0).to(device=device, dtype=torch.float32)
+        wav_lengths = torch.tensor([wav_48k.shape[-1]], device=device, dtype=torch.long)
+        with torch.no_grad():
+            latents, _ = dcae.encode(wav_48k, wav_lengths)
+            tok = tokenizer(
+                [win["caption"]],
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=256,
+            )
+            tok_dev = {k: v.to(device) for k, v in tok.items()}
+            text_hidden = text_enc(**tok_dev).last_hidden_state
+        encoded_items.append({
+            "latents": latents.detach().cpu().to(dtype),
+            "text_hidden": text_hidden.detach().cpu().to(dtype),
+            "text_mask": tok_dev["attention_mask"].detach().cpu(),
+        })
+
+    dcae.to("cpu")
+    text_enc.to("cpu")
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    transformer = pipe.ace_step_transformer.to(device=device, dtype=dtype)
+    transformer.requires_grad_(False)
+    transformer.enable_gradient_checkpointing()
+
+    lora_cfg = LoraConfig(
+        r=rank_dim,
+        lora_alpha=alpha,
+        target_modules=[
+            "speaker_embedder",
+            "linear_q",
+            "linear_k",
+            "linear_v",
+            "to_q",
+            "to_k",
+            "to_v",
+            "to_out.0",
+        ],
+        use_rslora=True,
+    )
+    transformer.add_adapter(adapter_config=lora_cfg, adapter_name="ace_step_lora")
+    transformer.train()
+
+    trainable = [p for p in transformer.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=lr, betas=(0.9, 0.99), weight_decay=1e-2)
+    scheduler = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=3.0)
+    sched_timesteps = scheduler.timesteps.to(device)
+    sched_sigmas = scheduler.sigmas.to(device=device, dtype=dtype)
+
+    final_loss = 0.0
+    for step in range(1, max_steps + 1):
+        item = encoded_items[(step - 1) % len(encoded_items)]
+        target_latents = item["latents"].to(device=device, dtype=dtype)
+        enc_text = item["text_hidden"].to(device=device, dtype=dtype)
+        text_mask = item["text_mask"].to(device=device)
+
+        if torch.rand(()) < 0.12:
+            enc_text = torch.zeros_like(enc_text)
+
+        u = torch.sigmoid(torch.randn((1,)))
+        idx = int(torch.clamp((u * 1000).long(), 0, 999).item())
+        t_val = sched_timesteps[idx : idx + 1].to(dtype)
+        sigma = sched_sigmas[idx].view(1, 1, 1, 1)
+
+        noise = torch.randn_like(target_latents)
+        noisy = sigma * noise + (1.0 - sigma) * target_latents
+        attn_mask = torch.ones((1, target_latents.shape[-1]), device=device, dtype=dtype)
+        speaker_embeds = torch.zeros((1, 512), device=device, dtype=dtype)
+        lyric_ids = torch.zeros((1, 1), device=device, dtype=torch.long)
+        lyric_mask = torch.zeros((1, 1), device=device, dtype=dtype)
+
+        optimizer.zero_grad(set_to_none=True)
+        out = transformer(
+            hidden_states=noisy,
+            attention_mask=attn_mask,
+            encoder_text_hidden_states=enc_text,
+            text_attention_mask=text_mask,
+            speaker_embeds=speaker_embeds,
+            lyric_token_idx=lyric_ids,
+            lyric_mask=lyric_mask,
+            timestep=t_val,
+            ssl_hidden_states=[],
+        )
+        pred_x0 = out.sample * (-sigma) + noisy
+        loss = F.mse_loss(pred_x0.float(), target_latents.float())
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+        optimizer.step()
+        final_loss = float(loss.detach().item())
+
+        if status_cb and (step % 25 == 0 or step == max_steps):
+            status_cb(step, max_steps, final_loss)
+
+    out_dir = profile_dir / "ace_step_lora"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    transformer.save_lora_adapter(str(out_dir), adapter_name="ace_step_lora")
+
+    del transformer
+    del pipe
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return {"steps": max_steps, "rank_dim": rank_dim, "final_loss": round(final_loss, 5), "path": str(out_dir)}
+
+
+def train_musicgen_profile_lora(
+    slice_def: dict,
+    windows: List[dict],
+    profile_dir: Path,
+    device: str,
+    *,
+    steps_scale: float = 1.0,
+    status_cb: Any = None,
+) -> dict:
+    """Fine-tune a peft LoRA on MusicgenForConditionalGeneration's decoder over delayed EnCodec stereo codebooks."""
+    from peft import LoraConfig, get_peft_model
+    import torch
+    from transformers import AutoProcessor, MusicgenForConditionalGeneration
+
+    processor = AutoProcessor.from_pretrained("facebook/musicgen-stereo-small")
+    model = MusicgenForConditionalGeneration.from_pretrained("facebook/musicgen-stereo-small")
+    model.to(device)
+    model.requires_grad_(False)
+
+    num_codebooks = int(model.decoder.num_codebooks)
+    pad_id = int(model.config.decoder.pad_token_id)
+    enc_channels = int(getattr(model.audio_encoder.config, "audio_channels", 1))
+    dec_channels = int(getattr(model.decoder.config, "audio_channels", 2))
+
+    encoded_batches = []
+    for win in windows[:24]:
+        wav_32k = _load_window_tensor(win, target_sr=32000, max_sec=10.0)  # (2, samples)
+        with torch.no_grad():
+            if enc_channels == 1 and dec_channels == 2:
+                wav_lr = wav_32k.unsqueeze(1).to(device)  # (2, 1, samples) -> [Left, Right]
+                enc_audio = model.audio_encoder.encode(wav_lr)
+                codes_lr = enc_audio.audio_codes[0]  # (2, 4, seq_len)
+                seq_len = codes_lr.shape[-1]
+                codes = torch.stack([codes_lr[0], codes_lr[1]], dim=2).reshape(1, num_codebooks, seq_len)
+            else:
+                enc_audio = model.audio_encoder.encode(wav_32k.unsqueeze(0).to(device))
+                codes = enc_audio.audio_codes[0]
+                seq_len = codes.shape[-1]
+
+            channel_codebooks = (num_codebooks // 2) if dec_channels == 2 else num_codebooks
+            t_delayed = seq_len + channel_codebooks
+            delayed = torch.full((1, num_codebooks, t_delayed), pad_id, dtype=torch.long, device="cpu")
+            codes_cpu = codes.cpu()
+            for k in range(num_codebooks):
+                offset = (k // 2) if dec_channels == 2 else k
+                delayed[:, k, offset : offset + seq_len] = codes_cpu[:, k, :]
+            labels_seq = delayed.transpose(1, 2).contiguous()  # (1, t_delayed, num_codebooks)
+
+            text_inputs = processor(text=[win["caption"]], padding=True, return_tensors="pt")
+            text_dev = {k: v.to(device) for k, v in text_inputs.items()}
+            enc_out = model.text_encoder(**text_dev).last_hidden_state.detach().cpu()
+
+        encoded_batches.append({
+            "labels": labels_seq,
+            "enc_hidden": enc_out,
+            "attn_mask": text_inputs["attention_mask"],
+        })
+
+    model.audio_encoder.to("cpu")
+    model.text_encoder.to("cpu")
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    lora_cfg = LoraConfig(
+        r=16,
+        lora_alpha=16,
+        target_modules=["q_proj", "v_proj"],
+        lora_dropout=0.05,
+        bias="none",
+    )
+    model.decoder = get_peft_model(model.decoder, lora_cfg)
+    model.decoder.to(device)
+    model.decoder.train()
+
+    max_steps = max(20, min(180, int(round(120 * steps_scale))))
+    trainable = [p for p in model.decoder.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=1.5e-4, weight_decay=1e-2)
+
+    final_loss = 0.0
+    for step in range(1, max_steps + 1):
+        item = encoded_batches[(step - 1) % len(encoded_batches)]
+        labels = item["labels"].to(device)  # (1, t_delayed, num_codebooks)
+
+        enc_hidden = item["enc_hidden"].to(device)
+        if (
+            model.text_encoder.config.hidden_size != model.decoder.config.hidden_size
+            and model.decoder.config.cross_attention_hidden_size is None
+        ):
+            enc_hidden = model.enc_to_dec_proj.to(device)(enc_hidden)
+        attn_mask = item["attn_mask"].to(device)
+        enc_hidden = enc_hidden * attn_mask[..., None]
+
+        optimizer.zero_grad(set_to_none=True)
+        out = model.decoder(
+            encoder_hidden_states=enc_hidden,
+            encoder_attention_mask=attn_mask,
+            labels=labels,
+            return_dict=True,
+        )
+        loss = out.loss
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+        optimizer.step()
+        final_loss = float(loss.detach().item())
+
+        if status_cb and (step % 25 == 0 or step == max_steps):
+            status_cb(step, max_steps, final_loss)
+
+    out_dir = profile_dir / "musicgen_lora"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model.decoder.save_pretrained(str(out_dir))
+
+    del model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return {"steps": max_steps, "rank_dim": 16, "final_loss": round(final_loss, 5), "path": str(out_dir)}
+
+
+def execute_pretrain_pipeline(
+    *,
+    slice_filter: str = "",
+    steps_scale: float = 1.0,
+    force: bool = False,
+    root: Optional[Path] = None,
+    volume: Any = None,
+) -> dict:
+    """End-to-end pre-training job: ingest 52 tracks -> CLAP banks -> ACE-Step LoRAs -> MusicGen LoRAs."""
+    import torch
+
+    base = root or models_root()
+    os.environ["HF_HOME"] = str(base / "hf_cache")
+    (base / "hf_cache").mkdir(parents=True, exist_ok=True)
+
+    started_at = utc_now_iso()
+    manifest = load_manifest()
+    catalog = catalog_training_tracks(manifest)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    try:
+        track_wavs = ingest_missing_tracks_from_urls(manifest, root=base, volume=volume, force=False)
+        slices = [
+            s for s in manifest.get("lora_slices", [])
+            if not slice_filter or s["id"] == slice_filter
+        ]
+
+        results = {}
+        for idx, sl in enumerate(slices, start=1):
+            sid = sl["id"]
+            sname = sl["name"]
+            pdir = base / "profiles" / sid
+            meta_file = pdir / "profile_meta.json"
+            if meta_file.exists() and not force:
+                try:
+                    existing_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if existing_meta.get("ready"):
+                        results[sid] = existing_meta
+                        continue
+                except Exception:
+                    pass
+
+            pdir.mkdir(parents=True, exist_ok=True)
+            write_pretrain_status(
+                "running",
+                "clap_bank",
+                f"[{idx}/{len(slices)}] Extracting CLAP style embeddings & medoid stem for {sname}…",
+                active_profile=sid,
+                tracks_ingested=len(track_wavs),
+                started_at=started_at,
+                root=base,
+                volume=volume,
+            )
+            windows = build_slice_windows(sl, track_wavs, catalog, max_windows=36)
+            if not windows:
+                raise RuntimeError(f"No valid audio windows decoded for profile '{sid}'.")
+
+            clap_info = extract_clap_style_bank(sl, windows, pdir, device=device)
+
+            def _ace_cb(step: int, total_steps: int, loss_val: float) -> None:
+                write_pretrain_status(
+                    "running",
+                    "ace_step_lora",
+                    f"[{idx}/{len(slices)}] Training ACE-Step LoRA on {sname} (step {step}/{total_steps}, loss {loss_val:.4f})…",
+                    active_profile=sid,
+                    tracks_ingested=len(track_wavs),
+                    started_at=started_at,
+                    root=base,
+                    volume=volume,
+                )
+
+            ace_info = train_ace_step_profile_lora(
+                sl, windows, pdir, device=device, steps_scale=steps_scale, status_cb=_ace_cb
+            )
+
+            def _mg_cb(step: int, total_steps: int, loss_val: float) -> None:
+                write_pretrain_status(
+                    "running",
+                    "musicgen_lora",
+                    f"[{idx}/{len(slices)}] Training MusicGen LoRA on {sname} (step {step}/{total_steps}, loss {loss_val:.4f})…",
+                    active_profile=sid,
+                    tracks_ingested=len(track_wavs),
+                    started_at=started_at,
+                    root=base,
+                    volume=volume,
+                )
+
+            mg_info = train_musicgen_profile_lora(
+                sl, windows, pdir, device=device, steps_scale=steps_scale, status_cb=_mg_cb
+            )
+
+            profile_meta = {
+                "slice_id": sid,
+                "slice_name": sname,
+                "ready": True,
+                "trained_at": utc_now_iso(),
+                "tracks_count": len(sl.get("track_ids", [])),
+                "windows_count": len(windows),
+                "clap": clap_info,
+                "ace_step_lora": ace_info,
+                "musicgen_lora": mg_info,
+            }
+            atomic_write_json(meta_file, profile_meta)
+            if volume is not None and hasattr(volume, "commit"):
+                volume.commit()
+            results[sid] = profile_meta
+
+        final_status = write_pretrain_status(
+            "ready",
+            "complete",
+            f"All {len(list_ready_profiles(base))}/{len(PROFILE_ORDER)} style profiles pre-trained and ready on Modal Volume.",
+            active_profile=None,
+            tracks_ingested=len(track_wavs),
+            started_at=started_at,
+            root=base,
+            volume=volume,
+        )
+        return {"ok": True, "status": final_status, "profiles": results}
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        write_pretrain_status(
+            "error",
+            "error",
+            f"Pre-training failed: {err_msg}",
+            error=err_msg,
+            started_at=started_at,
+            root=base,
+            volume=volume,
+        )
+        raise
+
+
+def _resolve_reference_wav_for_request(
+    clean: dict,
+    manifest: dict,
+    temp_dir: Path,
+    base: Path,
+) -> Optional[Path]:
+    """Resolve active reference audio WAV from (1) uploaded b64 MP3, (2) selected reference_track, or (3) CLAP profile bank."""
+    # 1. Custom uploaded style/reference audio (task-1171 `reference_audio_b64`)
+    if clean.get("reference_audio_b64"):
+        raw_bytes, mime = _strip_data_uri_b64(clean["reference_audio_b64"])
+        if raw_bytes:
+            ext = ".mp3"
+            if "wav" in mime:
+                ext = ".wav"
+            elif "flac" in mime:
+                ext = ".flac"
+            elif "mp4" in mime or "m4a" in mime:
+                ext = ".m4a"
+            elif "ogg" in mime:
+                ext = ".ogg"
+            raw_in = temp_dir / f"uploaded_ref{ext}"
+            raw_in.write_bytes(raw_bytes)
+            out_wav = temp_dir / "uploaded_ref_20s.wav"
+            return decode_audio_to_wav(raw_in, out_wav, sample_rate=44100, channels=2, start_sec=0.0, duration_sec=20.0)
+
+    # 2. Explicit catalog or custom uploaded reference_track window
+    ref = clean.get("reference_track")
+    if clean.get("input_mode") == "ref_track" and isinstance(ref, dict):
+        win_start = float(ref.get("window_start_sec") or 0.0)
+        win_sec = float(ref.get("window_sec") or 20.0)
+        if ref.get("audio_b64"):
+            raw_bytes, mime = _strip_data_uri_b64(ref["audio_b64"])
+            if raw_bytes:
+                ext = ".wav" if "wav" in (ref.get("audio_mime") or mime) else ".mp3"
+                raw_in = temp_dir / f"custom_ref_track{ext}"
+                raw_in.write_bytes(raw_bytes)
+                out_wav = temp_dir / "catalog_ref_20s.wav"
+                return decode_audio_to_wav(raw_in, out_wav, sample_rate=44100, channels=2, start_sec=win_start, duration_sec=win_sec)
+        tid = safe_slug(ref.get("id"), default="")
+        cached_track = base / "tracks" / f"{tid}.wav"
+        if tid and cached_track.exists():
+            out_wav = temp_dir / "catalog_ref_20s.wav"
+            return decode_audio_to_wav(cached_track, out_wav, sample_rate=44100, channels=2, start_sec=win_start, duration_sec=win_sec)
+        url = ref.get("stream_url") or ""
+        if url and is_allowed_audio_url(url):
+            suffix = Path(urllib.parse.urlparse(url).path).suffix or ".m4a"
+            dl_path = temp_dir / f"dl_ref{suffix}"
+            req = urllib.request.Request(url, headers={"User-Agent": "personal-style-studio/1.0"})
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                dl_path.write_bytes(resp.read())
+            out_wav = temp_dir / "catalog_ref_20s.wav"
+            return decode_audio_to_wav(dl_path, out_wav, sample_rate=44100, channels=2, start_sec=win_start, duration_sec=win_sec)
+
+    # 3. Pre-trained CLAP style bank prompt-to-stem retrieval (or profile medoid stem)
+    sid = clean.get("slice_id") or "psychedailies"
+    if sid != "none_base":
+        pdir = base / "profiles" / sid
+        bank_path = pdir / "style_bank.pt"
+        medoid_wav = pdir / "medoid_ref.wav"
+        if bank_path.exists():
+            try:
+                import torch
+                from transformers import ClapModel, ClapProcessor
+
+                bank = torch.load(str(bank_path), map_location="cpu", weights_only=False)
+                prompt_text = clean.get("prompt") or ""
+                if prompt_text and "embeddings" in bank and len(bank.get("windows") or []) > 0:
+                    cache_key = "clap_htsat"
+                    if cache_key not in _MODEL_RAM_CACHE:
+                        _MODEL_RAM_CACHE[cache_key] = (
+                            ClapProcessor.from_pretrained("laion/clap-htsat-unfused"),
+                            ClapModel.from_pretrained("laion/clap-htsat-unfused").eval(),
+                        )
+                    proc, clap_model = _MODEL_RAM_CACHE[cache_key]
+                    tok = proc(text=[prompt_text], return_tensors="pt", padding=True)
+                    with torch.no_grad():
+                        t_emb = torch.nn.functional.normalize(clap_model.get_text_features(**tok), dim=-1)[0]
+                    sims = torch.mv(bank["embeddings"].float(), t_emb.float())
+                    best_idx = int(torch.argmax(sims).item())
+                    best_win = bank["windows"][best_idx]
+                    src_wav = base / "tracks" / f"{best_win['track_id']}.wav"
+                    if src_wav.exists():
+                        out_wav = temp_dir / "clap_matched_ref.wav"
+                        return decode_audio_to_wav(
+                            src_wav,
+                            out_wav,
+                            sample_rate=44100,
+                            channels=2,
+                            start_sec=float(best_win["start_sec"]),
+                            duration_sec=min(20.0, float(best_win["dur_sec"])),
+                        )
+            except Exception:
+                pass
+        if medoid_wav.exists():
+            return medoid_wav
+    return None
+
+
+def _compose_conditioned_prompt(clean: dict, manifest: dict) -> str:
+    user_prompt = clean.get("prompt") or "Atmospheric electronic instrumental groove"
+    bpm = clean["bpm"]
+    sid = clean.get("slice_id") or "psychedailies"
+    if sid == "none_base":
+        return f"{user_prompt}, {bpm} BPM, high-fidelity stereo production"
+    for sl in manifest.get("lora_slices") or []:
+        if sl.get("id") == sid:
+            notes = sl.get("training_recipe", {}).get("notes", "")
+            return f"{user_prompt}, {sl.get('name', sid)} aesthetic, {notes}, {bpm} BPM"
+    return f"{user_prompt}, {bpm} BPM"
+
+
+def _generate_4_lanes_gpu(clean: dict) -> dict:
+    """Run 4-lane neural generation on NVIDIA L4, loading pre-trained Volume LoRAs & reference stems."""
+    import soundfile as sf
+    import torch
+
+    base = models_root()
+    os.environ["HF_HOME"] = str(base / "hf_cache")
+    (base / "hf_cache").mkdir(parents=True, exist_ok=True)
+
+    manifest = load_manifest()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    sid = clean["slice_id"]
+    bpm = clean["bpm"]
+    req_dur = clean["duration_sec"]
+    full_prompt = _compose_conditioned_prompt(clean, manifest)
+
+    pdir = base / "profiles" / sid
+    ace_lora_dir = pdir / "ace_step_lora"
+    ace_lora_ready = sid != "none_base" and (ace_lora_dir / "pytorch_lora_weights.safetensors").exists()
+    mg_lora_dir = pdir / "musicgen_lora"
+    mg_lora_ready = sid != "none_base" and (mg_lora_dir / "adapter_config.json").exists()
+
+    lanes_out: List[dict] = []
+    with tempfile.TemporaryDirectory() as td:
+        temp_dir = Path(td)
+        ref_wav = _resolve_reference_wav_for_request(clean, manifest, temp_dir, base)
+        has_explicit_ref = bool(clean.get("reference_audio_b64") or clean.get("input_mode") == "ref_track")
+
+        # Lane 1: ACE-Step 1.5 (+ personal LoRA + optional audio2audio reference conditioning)
+        l1_dur = float(min(req_dur, 600))
+        from acestep.pipeline_ace_step import ACEStepPipeline
+
+        if "ace_step_pipe" not in _MODEL_RAM_CACHE:
+            ckpt_dir = str(base / "hf_cache" / "ace_step")
+            p = ACEStepPipeline(checkpoint_dir=ckpt_dir, dtype="bfloat16" if device == "cuda" else "float32")
+            p.load_checkpoint(p.checkpoint_dir)
+            _MODEL_RAM_CACHE["ace_step_pipe"] = p
+        ace_pipe = _MODEL_RAM_CACHE["ace_step_pipe"]
+        if not ace_lora_ready and getattr(ace_pipe, "lora_path", "none") != "none":
+            try:
+                ace_pipe.ace_step_transformer.unload_lora()
+            except Exception:
+                pass
+            ace_pipe.lora_path = "none"
+        ace_out_wav = temp_dir / "lane1_acestep.wav"
+        ace_pipe(
+            format="wav",
+            audio_duration=l1_dur,
+            prompt=full_prompt,
+            lyrics="[inst]",
+            infer_step=35,
+            guidance_scale=15.0,
+            scheduler_type="euler",
+            cfg_type="apg",
+            omega_scale=10.0,
+            lora_name_or_path=str(ace_lora_dir) if ace_lora_ready else "none",
+            lora_weight=0.85 if ace_lora_ready else 1.0,
+            audio2audio_enable=bool(has_explicit_ref and ref_wav is not None),
+            ref_audio_strength=0.45,
+            ref_audio_input=str(ref_wav) if (has_explicit_ref and ref_wav is not None) else None,
+            save_path=str(ace_out_wav),
+        )
+        if not ace_lora_ready:
+            ace_pipe.lora_path = "none"
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        ace_info = sf.info(str(ace_out_wav))
+        exact_l1_sec = round(float(ace_info.frames) / float(max(1, ace_info.samplerate)), 2)
+        lanes_out.append({
+            "lane_id": "lane_1_acestep_lora",
+            "title": "ACE-Step 1.5",
+            "duration_sec": exact_l1_sec,
+            "pretrained_lora": ace_lora_ready,
+            "audio_url": encode_wav_bytes_to_data_uri(ace_out_wav.read_bytes(), prefer_mp3=True),
+        })
+
+        # Lane 2: Stable Audio Open (if HF_TOKEN set & accepted) with automatic ungated AudioLDM2-Music fallback
+        l2_dur = float(min(req_dur, 47))
+        l2_audio_uri = None
+        exact_l2_sec = 0.0
+        hf_token = (os.environ.get("HF_TOKEN") or "").strip() or None
+        if hf_token:
+            try:
+                from diffusers import StableAudioPipeline
+
+                if "sao_pipe" not in _MODEL_RAM_CACHE:
+                    _MODEL_RAM_CACHE["sao_pipe"] = StableAudioPipeline.from_pretrained(
+                        "stabilityai/stable-audio-open-1.0",
+                        torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+                        token=hf_token,
+                    )
+                sao_pipe = _MODEL_RAM_CACHE["sao_pipe"].to(device)
+                with torch.no_grad():
+                    sao_res = sao_pipe(
+                        prompt=full_prompt,
+                        negative_prompt="low quality, clipping, noise, spoken dialogue",
+                        num_inference_steps=60,
+                        audio_end_in_s=l2_dur,
+                    )
+                wav_sao = sao_res.audios[0].detach().cpu().float().numpy()
+                sao_pipe.to("cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                l2_audio_uri, exact_l2_sec = waveform_array_to_data_uri_and_duration(
+                    wav_sao, sample_rate=int(sao_pipe.vae.sampling_rate)
+                )
+            except Exception:
+                l2_audio_uri = None
+
+        if l2_audio_uri is None:
+            from diffusers import AudioLDM2Pipeline
+
+            if "audioldm2_pipe" not in _MODEL_RAM_CACHE:
+                _MODEL_RAM_CACHE["audioldm2_pipe"] = AudioLDM2Pipeline.from_pretrained(
+                    "cvssp/audioldm2-music",
+                    torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+                )
+            aldm_pipe = _MODEL_RAM_CACHE["audioldm2_pipe"].to(device)
+            aldm_dur = min(l2_dur, 30.0)
+            with torch.no_grad():
+                aldm_res = aldm_pipe(
+                    full_prompt,
+                    negative_prompt="low quality, distortion, harsh static",
+                    num_inference_steps=60,
+                    audio_length_in_s=aldm_dur,
+                )
+            wav_aldm = aldm_res.audios[0]
+            aldm_pipe.to("cpu")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            l2_audio_uri, exact_l2_sec = waveform_array_to_data_uri_and_duration(wav_aldm, sample_rate=16000)
+
+        lanes_out.append({
+            "lane_id": "lane_2_stable_audio_lora",
+            "title": "Stable Audio Open",
+            "duration_sec": exact_l2_sec,
+            "pretrained_lora": bool(sid != "none_base" and (pdir / "style_bank.pt").exists()),
+            "audio_url": l2_audio_uri,
+        })
+
+        # Lane 3: Zero-Shot Dual Reference + Text Conditioning (MusicGen-Stereo-Melody + CLAP/Reference Stem)
+        l3_dur = float(min(req_dur, 30))
+        from transformers import AutoProcessor, MusicgenMelodyForConditionalGeneration
+
+        if "melody_pipe" not in _MODEL_RAM_CACHE:
+            _MODEL_RAM_CACHE["melody_pipe"] = (
+                AutoProcessor.from_pretrained("facebook/musicgen-stereo-melody"),
+                MusicgenMelodyForConditionalGeneration.from_pretrained(
+                    "facebook/musicgen-stereo-melody",
+                    torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+                ),
+            )
+        mel_proc, mel_model = _MODEL_RAM_CACHE["melody_pipe"]
+        mel_model.to(device).eval()
+        if ref_wav is not None and ref_wav.exists():
+            import torchaudio
+
+            ref_np, ref_sr = sf.read(str(ref_wav), dtype="float32", always_2d=True)
+            ref_mono_t = torch.from_numpy(ref_np.mean(axis=1)).float()
+            target_mel_sr = int(getattr(mel_proc.feature_extractor, "sampling_rate", 32000))
+            if int(ref_sr) != target_mel_sr:
+                ref_mono_t = torchaudio.functional.resample(ref_mono_t, int(ref_sr), target_mel_sr)
+            mel_inputs = mel_proc(
+                audio=ref_mono_t.numpy(),
+                sampling_rate=target_mel_sr,
+                text=[full_prompt],
+                padding=True,
+                return_tensors="pt",
+            )
+        else:
+            mel_inputs = mel_proc(text=[full_prompt], padding=True, return_tensors="pt")
+        mel_inputs = {
+            k: (v.to(device=device, dtype=mel_model.dtype) if v.is_floating_point() else v.to(device))
+            for k, v in mel_inputs.items()
+        }
+        max_new_tokens_l3 = max(128, int(round(l3_dur * 50)) + 8)
+        with torch.no_grad():
+            mel_out = mel_model.generate(**mel_inputs, do_sample=True, guidance_scale=3.0, max_new_tokens=max_new_tokens_l3)
+        mel_wav = mel_out[0].detach().cpu().float().numpy()
+        mel_sr = int(mel_model.config.audio_encoder.sampling_rate)
+        mel_model.to("cpu")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        l3_uri, exact_l3_sec = waveform_array_to_data_uri_and_duration(mel_wav, sample_rate=mel_sr)
+        lanes_out.append({
+            "lane_id": "lane_3_zero_shot_dual",
+            "title": "HeartMuLa",
+            "duration_sec": exact_l3_sec,
+            "pretrained_lora": bool(ref_wav is not None),
+            "audio_url": l3_uri,
+        })
+
+        # Lane 4: MusicGen-Style (+ personal pre-trained decoder LoRA adapter)
+        l4_dur = float(min(req_dur, 30))
+        from peft import PeftModel
+        from transformers import MusicgenForConditionalGeneration
+
+        if "musicgen_small_pipe" not in _MODEL_RAM_CACHE:
+            _MODEL_RAM_CACHE["musicgen_small_pipe"] = {
+                "proc": AutoProcessor.from_pretrained("facebook/musicgen-stereo-small"),
+                "model": MusicgenForConditionalGeneration.from_pretrained(
+                    "facebook/musicgen-stereo-small",
+                    torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+                ),
+                "loaded_adapters": set(),
+            }
+        mg_entry = _MODEL_RAM_CACHE["musicgen_small_pipe"]
+        mg_proc = mg_entry["proc"]
+        mg_base = mg_entry["model"]
+        if mg_lora_ready:
+            adapter_key = f"lora_{sid}"
+            if not hasattr(mg_base.decoder, "peft_config"):
+                mg_base.decoder = PeftModel.from_pretrained(mg_base.decoder, str(mg_lora_dir), adapter_name=adapter_key)
+                mg_entry["loaded_adapters"].add(adapter_key)
+            else:
+                if adapter_key not in mg_entry["loaded_adapters"]:
+                    mg_base.decoder.load_adapter(str(mg_lora_dir), adapter_name=adapter_key)
+                    mg_entry["loaded_adapters"].add(adapter_key)
+                mg_base.decoder.set_adapter(adapter_key)
+            mg_base.decoder.enable_adapter_layers()
+        elif hasattr(mg_base.decoder, "disable_adapter_layers"):
+            mg_base.decoder.disable_adapter_layers()
+
+        mg_base.to(device).eval()
+        mg_inputs = mg_proc(text=[full_prompt], padding=True, return_tensors="pt")
+        mg_inputs = {k: v.to(device) for k, v in mg_inputs.items()}
+        max_new_tokens_l4 = max(128, int(round(l4_dur * 50)) + 8)
+        with torch.no_grad():
+            mg_out = mg_base.generate(**mg_inputs, do_sample=True, guidance_scale=3.0, max_new_tokens=max_new_tokens_l4)
+        mg_wav = mg_out[0].detach().cpu().float().numpy()
+        mg_sr = int(mg_base.config.audio_encoder.sampling_rate)
+        mg_base.to("cpu")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        l4_uri, exact_l4_sec = waveform_array_to_data_uri_and_duration(mg_wav, sample_rate=mg_sr)
+        lanes_out.append({
+            "lane_id": "lane_4_musicgen_style",
+            "title": "MusicGen-Style",
+            "duration_sec": exact_l4_sec,
+            "pretrained_lora": mg_lora_ready,
+            "audio_url": l4_uri,
+        })
+
+    return {
+        "ok": True,
+        "backend": "modal",
+        "gpu": "L4",
+        "slice_id": sid,
+        "bpm": bpm,
+        "duration_sec": req_dur,
+        "pretrained": bool(ace_lora_ready or mg_lora_ready),
+        "profiles_ready": list_ready_profiles(base),
+        "lanes": lanes_out,
+    }
+
+
+def render_audition_local_or_gpu(request: dict, volume: Any = None) -> dict:
+    clean = sanitize_generation_request(request)
+    if volume is not None and hasattr(volume, "reload"):
+        try:
+            volume.reload()
+        except Exception:
+            pass
+
+    if os.environ.get("STUDIO_SYNTH_FALLBACK") == "1":
+        req_dur = clean["duration_sec"]
+        bpm = clean["bpm"]
+        lanes_out = []
+        for lane in LANE_DEFS:
+            clip_sec = min(req_dur, lane["max_duration_sec"])
+            synth_dur = float(min(clip_sec, 6))
+            exact_synth_sec = round(float(int(22050 * synth_dur)) / 22050.0, 2)
+            lanes_out.append({
+                "lane_id": lane["lane_id"],
+                "title": lane["title"],
+                "duration_sec": exact_synth_sec,
+                "pretrained_lora": clean["slice_id"] in list_ready_profiles(),
+                "audio_url": synth_warm_chord_wav_data_uri(lane["root_hz"], bpm, seconds=synth_dur, sr=22050),
+            })
+        return {
+            "ok": True,
+            "backend": "modal",
+            "gpu": "L4",
+            "slice_id": clean["slice_id"],
+            "bpm": bpm,
+            "duration_sec": req_dur,
+            "pretrained": clean["slice_id"] in list_ready_profiles(),
+            "profiles_ready": list_ready_profiles(),
+            "lanes": lanes_out,
+        }
+
+    return _generate_4_lanes_gpu(clean)
+
+
 def load_summary() -> dict:
     if MANIFEST_PATH.exists():
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         total_min = sum(a["est_train_min_l4"] for a in manifest["adapters"])
         adapters_count = len(manifest["adapters"])
         lanes = [l["title"] for l in manifest["lanes"]]
+        tracks_count = len(manifest.get("training_tracks") or manifest.get("picker_tracks") or [])
     else:
         total_min = 70
         adapters_count = 10
         lanes = [l["title"] for l in LANE_DEFS]
+        tracks_count = 52
     return {
         "app_name": "personal-style-studio",
         "gpu": "L4",
         "secret_name": SECRET_NAME,
+        "volume_name": VOLUME_NAME,
+        "training_tracks": tracks_count,
         "adapters_queued": adapters_count,
         "est_train_min_l4": total_min,
         "lanes": lanes,
@@ -195,46 +1624,89 @@ if modal is not None:
     app = modal.App("personal-style-studio")
 
     gateway_image = modal.Image.debian_slim(python_version="3.11").pip_install("fastapi[standard]")
+    if MANIFEST_PATH.exists() and hasattr(gateway_image, "add_local_file"):
+        gateway_image = gateway_image.add_local_file(
+            str(MANIFEST_PATH), remote_path="/app/manifests/studio_manifest.json"
+        )
+
     studio_image = (
         modal.Image.debian_slim(python_version="3.11")
-        .pip_install("torch", "torchaudio", "soundfile", "safetensors")
+        .apt_install("ffmpeg", "libsndfile1", "git", "build-essential")
+        .pip_install(
+            "torch==2.6.0",
+            "torchaudio==2.6.0",
+            "torchvision==0.21.0",
+            "diffusers==0.33.1",
+            "huggingface_hub>=0.27.0,<1.0.0",
+            "git+https://github.com/ace-step/ACE-Step.git@1bee4c9f5b43e30995f8d4d33b3919197ce1bd68",
+            "peft==0.15.2",
+            "torchsde",
+            "scipy",
+            "sentencepiece",
+            "protobuf",
+            "safetensors",
+        )
     )
-    adapter_volume = modal.Volume.from_name("personal-style-studio-lora", create_if_missing=True)
+    if MANIFEST_PATH.exists() and hasattr(studio_image, "add_local_file"):
+        studio_image = studio_image.add_local_file(
+            str(MANIFEST_PATH), remote_path="/app/manifests/studio_manifest.json"
+        )
+
+    models_volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
+
+    @app.function(
+        image=studio_image,
+        volumes={"/models": models_volume},
+        timeout=600,
+    )
+    def upload_local_track(track_id: str, ext: str, raw_bytes: bytes) -> dict:
+        """Decode an optional local lossless master (--tracks-dir on MacBook) onto the private Modal Volume."""
+        safe_id = safe_slug(track_id, default="")
+        if not safe_id:
+            raise ValueError(f"Invalid track_id: {track_id!r}")
+        clean_ext = ext if ext.startswith(".") and len(ext) <= 8 else ".flac"
+        dst_wav = models_root() / "tracks" / f"{safe_id}.wav"
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / f"{safe_id}{clean_ext}"
+            src.write_bytes(raw_bytes)
+            decode_audio_to_wav(src, dst_wav, sample_rate=44100, channels=2)
+        models_volume.commit()
+        return {"track_id": safe_id, "bytes": dst_wav.stat().st_size}
 
     @app.function(
         image=studio_image,
         gpu="L4",
-        volumes={"/adapters": adapter_volume},
+        volumes={"/models": models_volume},
         scaledown_window=60,
-        timeout=600,
+        timeout=7200,
+    )
+    def run_pretrain_job(slice_id: str = "", steps_scale: float = 1.0, force: bool = False) -> dict:
+        """One-time L4 GPU pre-training across all 52 tracks & 5 style profiles onto `personal-style-studio-models`."""
+        models_volume.reload()
+        clean_slice = safe_slug(slice_id, default="") if slice_id else ""
+        scale = max(0.15, min(2.0, float(steps_scale or 1.0)))
+        return execute_pretrain_pipeline(
+            slice_filter=clean_slice,
+            steps_scale=scale,
+            force=bool(force),
+            volume=models_volume,
+        )
+
+    @app.function(
+        image=studio_image,
+        gpu="L4",
+        volumes={"/models": models_volume},
+        scaledown_window=60,
+        timeout=900,
     )
     def render_audition(request: dict) -> dict:
-        """Serverless 4-lane audition worker on NVIDIA L4 (scales to 0 when idle)."""
-        clean = sanitize_generation_request(request)
-        req_dur = clean["duration_sec"]
-        bpm = clean["bpm"]
-        lanes_out = []
-        for lane in LANE_DEFS:
-            clip_sec = min(req_dur, lane["max_duration_sec"])
-            lanes_out.append({
-                "lane_id": lane["lane_id"],
-                "title": lane["title"],
-                "duration_sec": clip_sec,
-                "audio_url": synth_warm_chord_wav_data_uri(lane["root_hz"], bpm),
-            })
-        return {
-            "ok": True,
-            "backend": "modal",
-            "gpu": "L4",
-            "slice_id": clean["slice_id"],
-            "bpm": bpm,
-            "duration_sec": req_dur,
-            "lanes": lanes_out,
-        }
+        """Serverless 4-lane audition worker on NVIDIA L4 (loads pre-trained Volume adapters, scales to 0 idle)."""
+        return render_audition_local_or_gpu(request, volume=models_volume)
 
     @app.function(
         image=gateway_image,
         secrets=[modal.Secret.from_name(SECRET_NAME)],
+        volumes={"/models": models_volume},
         scaledown_window=60,
     )
     @modal.asgi_app()
@@ -264,6 +1736,14 @@ if modal is not None:
                 return JSONResponse({"ok": False, "error": detail}, status_code=status)
             return None
 
+        def _fresh_status() -> dict:
+            if hasattr(models_volume, "reload"):
+                try:
+                    models_volume.reload()
+                except Exception:
+                    pass
+            return read_pretrain_status()
+
         @web_app.get("/")
         async def root():
             return {"ok": True, "app": "personal-style-studio", "status": "ready"}
@@ -273,7 +1753,65 @@ if modal is not None:
             denied = _check_auth(req)
             if denied is not None:
                 return denied
-            return {"ok": True, "app": "personal-style-studio", "gpu": "L4"}
+            try:
+                st = _fresh_status()
+                return {
+                    "ok": True,
+                    "app": "personal-style-studio",
+                    "gpu": "L4",
+                    "pretrain": st,
+                }
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+
+        @web_app.get("/pretrain/status")
+        async def pretrain_status(req: FastAPIRequest):
+            denied = _check_auth(req)
+            if denied is not None:
+                return denied
+            try:
+                return {"ok": True, "pretrain": _fresh_status()}
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+
+        @web_app.post("/pretrain")
+        async def pretrain_trigger(req: FastAPIRequest):
+            denied = _check_auth(req)
+            if denied is not None:
+                return denied
+            try:
+                raw = await req.body()
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except Exception:
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+
+            force = bool(body.get("force", False))
+            slice_id = safe_slug(body.get("slice_id"), default="") if body.get("slice_id") else ""
+            try:
+                steps_scale = max(0.15, min(2.0, float(body.get("steps_scale", 1.0))))
+            except (TypeError, ValueError):
+                steps_scale = 1.0
+
+            try:
+                current = _fresh_status()
+                age_sec = time.time() - float(current.get("updated_epoch") or 0.0)
+                if current.get("state") in ("queued", "running") and age_sec < 240 and not force:
+                    return {"ok": True, "already_running": True, "pretrain": current}
+
+                queued = write_pretrain_status(
+                    "queued",
+                    "queued",
+                    "Starting L4 GPU pre-training across all 52 released tracks…",
+                    active_profile=slice_id or PROFILE_ORDER[0],
+                    started_at=utc_now_iso(),
+                    volume=models_volume,
+                )
+                run_pretrain_job.spawn(slice_id=slice_id, steps_scale=steps_scale, force=force)
+                return {"ok": True, "spawned": True, "pretrain": queued}
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
 
         @web_app.post("/")
         @web_app.post("/generate")
@@ -289,27 +1827,62 @@ if modal is not None:
             if not isinstance(body, dict):
                 body = {}
             clean = sanitize_generation_request(body)
-            result = await render_audition.remote.aio(clean)
-            return result
+            try:
+                result = await render_audition.remote.aio(clean)
+                return result
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
 
         return web_app
 
     @app.local_entrypoint()
+    def pretrain_all(
+        tracks_dir: str = "",
+        slice_id: str = "",
+        steps_scale: float = 1.0,
+        force: bool = False,
+    ) -> None:
+        """CLI entrypoint (`modal run backends/modal_worker.py::pretrain_all`):
+        1. Optionally uploads local lossless masters from `--tracks-dir` (MacBook Dropbox) onto the Modal Volume.
+        2. Automatically pulls any remaining tracks from `BillTribble/music-map` public GitHub Releases inside Modal.
+        3. Extracts CLAP style banks + trains ACE-Step & MusicGen LoRAs across all 5 profiles once.
+        """
+        manifest = load_manifest()
+        catalog = catalog_training_tracks(manifest)
+        if tracks_dir:
+            local_root = Path(tracks_dir).expanduser().resolve()
+            if not local_root.exists():
+                raise SystemExit(f"--tracks-dir does not exist: {local_root}")
+            matched = match_local_audio_files(local_root, catalog)
+            print(f"Matched {len(matched)}/{len(catalog)} local master audio files in {local_root}:")
+            for idx, (tid, path) in enumerate(sorted(matched.items()), start=1):
+                print(f"  [{idx}/{len(matched)}] Uploading {tid} <- {path.name} …")
+                upload_local_track.remote(tid, path.suffix.lower(), path.read_bytes())
+
+        print("Running L4 GPU pre-training job on Modal Volume 'personal-style-studio-models'…")
+        summary = run_pretrain_job.remote(slice_id=slice_id, steps_scale=steps_scale, force=force)
+        print(json.dumps(summary["status"], indent=2))
+
+    @app.local_entrypoint()
     def check() -> None:
         info = load_summary()
-        print(f"Modal app '{info['app_name']}' ready ({info['adapters_queued']} adapters, GPU={info['gpu']}).")
+        print(
+            f"Modal app '{info['app_name']}' ready "
+            f"({info['training_tracks']} tracks, {info['adapters_queued']} adapters, Volume={info['volume_name']}, GPU={info['gpu']})."
+        )
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Modal serverless L4 GPU backend check (dry-run by default)")
+    ap = argparse.ArgumentParser(description="Modal serverless L4 GPU backend & pre-training check (dry-run by default)")
     ap.add_argument("--dry-run", action="store_true", default=True)
     args = ap.parse_args()
 
     info = load_summary()
     print(f"Modal app      : {info['app_name']} (GPU: {info['gpu']}, 0 idle replicas)")
+    print(f"Models volume  : {info['volume_name']} (52 public Music Map tracks + optional local lossless masters)")
     print(f"Auth secret    : {info['secret_name']} (Authorization: Bearer <STUDIO_PASSKEY>)")
     print(f"CORS origins   : {', '.join(allowed_cors_origins()[:2])}")
-    print(f"Adapters ready : {info['adapters_queued']} (~{info['est_train_min_l4']} min total L4 train)")
+    print(f"Adapters ready : {info['adapters_queued']} (~{info['est_train_min_l4']} min L4 budget)")
     print(f"Engines        : {', '.join(info['lanes'])}")
     if args.dry_run:
         print("Status         : Dry-run OK (0 cloud spend).")

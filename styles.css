@@ -148,6 +148,52 @@ h1, h2, h3, .brand-title, .lane-title {
   font-size: 13px;
 }
 
+.pretrain-box {
+  border-radius: 14px;
+  padding: 12px;
+  background: var(--md-sys-color-surface-container);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+[data-theme='dark'] .pretrain-box {
+  background: var(--md-sys-color-surface-container-highest);
+}
+
+.pretrain-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pretrain-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface);
+}
+
+.pretrain-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--md-sys-color-primary);
+}
+
+.pretrain-detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.pretrain-btn {
+  width: 100%;
+  justify-content: center;
+  padding: 8px 14px;
+  font-size: 12px;
+}
+
 /* Main Workspace */
 .workspace {
   display: grid;

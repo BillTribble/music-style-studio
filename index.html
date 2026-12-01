@@ -49,6 +49,14 @@
               <input type="password" id="modalPasskeyInput" class="text-input" placeholder="Passkey" autocomplete="current-password">
             </div>
             <p class="modal-error" id="modalError" role="alert" hidden></p>
+            <div class="pretrain-box" id="pretrainSection" hidden>
+              <div class="pretrain-row">
+                <span class="pretrain-title">Style adapters</span>
+                <span class="pretrain-count num-readout" id="pretrainCountBadge">0 / 5</span>
+              </div>
+              <p class="pretrain-detail" id="pretrainDetailText">Train once across all 52 Music Map tracks onto your Modal Volume.</p>
+              <button type="button" class="tonal-btn pretrain-btn" id="pretrainTriggerBtn">Pre-train profiles</button>
+            </div>
             <div class="popover-actions">
               <button type="button" class="tonal-btn" id="modalClearBtn" hidden>Disconnect</button>
               <button type="button" class="primary-btn popover-save-btn" id="modalSaveBtn">Save</button>

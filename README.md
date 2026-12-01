@@ -1,8 +1,8 @@
 # Personal style studio
 
-Static 4-engine music audition deck and 10-adapter LoRA workbench hosted on GitHub Pages, backed by a passkey-protected serverless NVIDIA L4 GPU endpoint on Modal (`$0/hr` when idle).
+Static 4-engine music audition deck and 5-profile personal style workbench hosted on GitHub Pages, backed by a passkey-protected serverless NVIDIA L4 GPU worker and persistent `personal-style-studio-models` Volume on Modal (`$0/hr` when idle).
 
-## Setup (MacBook or GitHub Codespaces)
+## 1. Deploy Modal GPU gateway (MacBook or GitHub Codespaces)
 
 ```bash
 git clone https://github.com/BillTribble/music-style-studio.git && cd music-style-studio
@@ -13,3 +13,19 @@ python3 -m venv .venv && .venv/bin/pip install modal
 ```
 
 Open the GitHub Pages app, click **Modal · Setup**, and paste your deployed `https://…modal.run` URL and passkey (stored strictly in your browser's `localStorage`).
+
+## 2. Pre-train all 5 style profiles once (zero retraining on Generate)
+
+All 52 full-length released Music Map tracks (`135.6 MiB`) are pulled directly inside Modal's cloud container onto your private `personal-style-studio-models` Volume to build CLAP style banks + `ACE-Step` and `MusicGen` LoRA adapters:
+
+- **1-click in the browser:** Click **Modal · Ready** in the top bar and click **Pre-train profiles**.
+- **Or 1-line CLI (detached in cloud):**
+  ```bash
+  .venv/bin/modal run --detach backends/modal_worker.py::pretrain_all
+  ```
+- **Optional lossless override (from MacBook Dropbox `.flac` / `.wav` masters):**
+  ```bash
+  .venv/bin/modal run backends/modal_worker.py::pretrain_all --tracks-dir "/path/to/Dropbox/Music"
+  ```
+
+Once pre-trained, every **Generate** tap loads the saved Volume adapters and renders in seconds with zero retraining.

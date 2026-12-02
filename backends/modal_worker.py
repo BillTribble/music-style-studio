@@ -52,6 +52,15 @@ MANIFEST_PATH = STUDIO_DIR / "manifests" / "studio_manifest.json"
 CONTAINER_MANIFEST_PATH = Path("/app/manifests/studio_manifest.json")
 PUBLIC_MANIFEST_URL = "https://billtribble.github.io/music-style-studio/manifests/studio_manifest.json"
 
+FLOWING_WAVE_27_REF_REL_PATH = Path("assets/refs/flowing_wave_27_beats_vocals.mp3")
+FLOWING_WAVE_27_REF_LOCAL_PATH = STUDIO_DIR / FLOWING_WAVE_27_REF_REL_PATH
+CONTAINER_FLOWING_WAVE_27_REF_PATH = Path("/app") / FLOWING_WAVE_27_REF_REL_PATH
+FLOWING_WAVE_27_REF_PUBLIC_URL = (
+    "https://billtribble.github.io/music-style-studio/assets/refs/flowing_wave_27_beats_vocals.mp3"
+)
+FLOWING_WAVE_27_REF_START_SEC = 2049.0  # 34:09 in 35:23.70 lossless master (beats + vocals climax)
+FLOWING_WAVE_27_REF_DURATION_SEC = 30.0
+
 SECRET_NAME = "personal-style-studio-auth"
 VOLUME_NAME = "personal-style-studio-models"
 
@@ -2219,6 +2228,52 @@ def execute_pretrain_pipeline(
         raise
 
 
+def _wav_duration_sec(wav_path: Path) -> float:
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = wf.getframerate()
+            return float(wf.getnframes()) / float(sr) if sr > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _find_bundled_flowing_wave_ref_clip() -> Optional[Path]:
+    for cand in (CONTAINER_FLOWING_WAVE_27_REF_PATH, FLOWING_WAVE_27_REF_LOCAL_PATH):
+        if cand.is_file() and cand.stat().st_size > 1024:
+            return cand
+    return None
+
+
+def build_flowing_wave_eval_ref_request(manifest: dict) -> dict:
+    """Build Eval Suite Sweep 2 reference request using the 34:09-34:39 beats+vocals climax of Flowing Wave 27."""
+    fw_master = manifest.get("flowing_wave_27_master") or {}
+    try:
+        ref_start = int(round(float(fw_master.get("ref_start_sec") or FLOWING_WAVE_27_REF_START_SEC)))
+    except (TypeError, ValueError):
+        ref_start = int(round(FLOWING_WAVE_27_REF_START_SEC))
+    if ref_start < 180:
+        ref_start = int(round(FLOWING_WAVE_27_REF_START_SEC))
+    try:
+        ref_dur = max(5, min(30, int(round(float(fw_master.get("ref_duration_sec") or FLOWING_WAVE_27_REF_DURATION_SEC)))))
+    except (TypeError, ValueError):
+        ref_dur = int(round(FLOWING_WAVE_27_REF_DURATION_SEC))
+    ref_url = str(fw_master.get("ref_public_url") or FLOWING_WAVE_27_REF_PUBLIC_URL)
+    return {
+        "slice_id": "flowing_wave_27",
+        "input_mode": "ref_track",
+        "prompt": "",
+        "bpm": 118,
+        "duration_sec": 30,
+        "reference_track": {
+            "id": "flowing_wave_27",
+            "title": "Flowing Wave 27",
+            "stream_url": ref_url,
+            "window_start_sec": ref_start,
+            "window_sec": ref_dur,
+        },
+    }
+
+
 def _resolve_reference_wav_for_request(
     clean: dict,
     manifest: dict,
@@ -2226,6 +2281,7 @@ def _resolve_reference_wav_for_request(
     base: Path,
 ) -> Optional[Path]:
     """Resolve active reference audio WAV from (1) uploaded b64 MP3, (2) selected reference_track, or (3) CLAP profile bank."""
+    temp_dir.mkdir(parents=True, exist_ok=True)
     # 1. Custom uploaded style/reference audio (task-1171 `reference_audio_b64`)
     if clean.get("reference_audio_b64"):
         raw_bytes, mime = _strip_data_uri_b64(clean["reference_audio_b64"])
@@ -2239,10 +2295,12 @@ def _resolve_reference_wav_for_request(
                 ext = ".m4a"
             elif "ogg" in mime:
                 ext = ".ogg"
+            ref_meta = clean.get("reference_track") if isinstance(clean.get("reference_track"), dict) else {}
+            up_dur = min(30.0, max(5.0, float(ref_meta.get("window_sec") or 20.0)))
             raw_in = temp_dir / f"uploaded_ref{ext}"
             raw_in.write_bytes(raw_bytes)
             out_wav = temp_dir / "uploaded_ref_20s.wav"
-            return decode_audio_to_wav(raw_in, out_wav, sample_rate=44100, channels=2, start_sec=0.0, duration_sec=20.0)
+            return decode_audio_to_wav(raw_in, out_wav, sample_rate=44100, channels=2, start_sec=0.0, duration_sec=up_dur)
 
     # 2. Explicit catalog or custom uploaded reference_track / audio2audio / inpaint window
     ref = clean.get("reference_track")
@@ -2256,10 +2314,41 @@ def _resolve_reference_wav_for_request(
                 raw_in = temp_dir / f"custom_ref_track{ext}"
                 raw_in.write_bytes(raw_bytes)
                 out_wav = temp_dir / "catalog_ref_20s.wav"
-                return decode_audio_to_wav(raw_in, out_wav, sample_rate=44100, channels=2, start_sec=win_start, duration_sec=win_sec)
+                return decode_audio_to_wav(raw_in, out_wav, sample_rate=44100, channels=2, start_sec=0.0, duration_sec=win_sec)
         tid = safe_slug(ref.get("id"), default="")
         cached_track = base / "tracks" / f"{tid}.wav"
-        if tid and cached_track.exists():
+        if tid == "flowing_wave_27":
+            eff_start = win_start if win_start >= 180.0 else FLOWING_WAVE_27_REF_START_SEC
+            eff_sec = max(5.0, min(30.0, win_sec if win_sec >= 25.0 else FLOWING_WAVE_27_REF_DURATION_SEC))
+            if cached_track.exists() and _wav_duration_sec(cached_track) >= eff_start + 5.0:
+                out_wav = temp_dir / "catalog_ref_30s.wav"
+                return decode_audio_to_wav(
+                    cached_track, out_wav, sample_rate=44100, channels=2, start_sec=eff_start, duration_sec=eff_sec
+                )
+            bundled_fw = _find_bundled_flowing_wave_ref_clip()
+            if bundled_fw is not None:
+                out_wav = temp_dir / "catalog_ref_30s.wav"
+                return decode_audio_to_wav(
+                    bundled_fw, out_wav, sample_rate=44100, channels=2, start_sec=0.0, duration_sec=eff_sec
+                )
+            url = ref.get("stream_url") or FLOWING_WAVE_27_REF_PUBLIC_URL
+            if url and is_allowed_audio_url(url):
+                suffix = Path(urllib.parse.urlparse(url).path).suffix or ".mp3"
+                dl_path = temp_dir / f"dl_ref{suffix}"
+                req = urllib.request.Request(url, headers={"User-Agent": "personal-style-studio/1.0"})
+                with urllib.request.urlopen(req, timeout=45) as resp:
+                    dl_path.write_bytes(resp.read())
+                out_wav = temp_dir / "catalog_ref_30s.wav"
+                is_presliced = "flowing_wave_27_beats_vocals" in url
+                return decode_audio_to_wav(
+                    dl_path,
+                    out_wav,
+                    sample_rate=44100,
+                    channels=2,
+                    start_sec=0.0 if is_presliced else eff_start,
+                    duration_sec=eff_sec,
+                )
+        if tid and tid != "flowing_wave_27" and cached_track.exists():
             out_wav = temp_dir / "catalog_ref_20s.wav"
             return decode_audio_to_wav(cached_track, out_wav, sample_rate=44100, channels=2, start_sec=win_start, duration_sec=win_sec)
         url = ref.get("stream_url") or ""
@@ -3871,20 +3960,7 @@ def execute_eval_suite_job(
 
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
-            fw_ref_req = {
-                "slice_id": "flowing_wave_27",
-                "input_mode": "ref_track",
-                "prompt": "",
-                "bpm": 118,
-                "duration_sec": 30,
-                "reference_track": {
-                    "id": "flowing_wave_27",
-                    "title": "Flowing Wave 27",
-                    "stream_url": "https://github.com/BillTribble/music-map/releases/download/audio-streams-v1/ecstatic_wave_1_v33.m4a",
-                    "window_start_sec": 62,
-                    "window_sec": 20,
-                },
-            }
+            fw_ref_req = build_flowing_wave_eval_ref_request(manifest)
             fw_ref_wav = _resolve_reference_wav_for_request(fw_ref_req, manifest, tdir, base)
 
             for idx, row in enumerate(rows):
@@ -4057,6 +4133,11 @@ if modal is not None:
         studio_image = studio_image.add_local_file(
             str(MANIFEST_PATH), remote_path="/app/manifests/studio_manifest.json"
         )
+    if FLOWING_WAVE_27_REF_LOCAL_PATH.exists() and hasattr(studio_image, "add_local_file"):
+        studio_image = studio_image.add_local_file(
+            str(FLOWING_WAVE_27_REF_LOCAL_PATH),
+            remote_path=str(CONTAINER_FLOWING_WAVE_27_REF_PATH),
+        )
 
     heartmula_image = (
         modal.Image.debian_slim(python_version="3.11")
@@ -4066,6 +4147,11 @@ if modal is not None:
     if MANIFEST_PATH.exists() and hasattr(heartmula_image, "add_local_file"):
         heartmula_image = heartmula_image.add_local_file(
             str(MANIFEST_PATH), remote_path="/app/manifests/studio_manifest.json"
+        )
+    if FLOWING_WAVE_27_REF_LOCAL_PATH.exists() and hasattr(heartmula_image, "add_local_file"):
+        heartmula_image = heartmula_image.add_local_file(
+            str(FLOWING_WAVE_27_REF_LOCAL_PATH),
+            remote_path=str(CONTAINER_FLOWING_WAVE_27_REF_PATH),
         )
 
     models_volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)

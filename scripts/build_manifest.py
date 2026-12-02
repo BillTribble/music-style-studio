@@ -21,6 +21,22 @@ STUDIO_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_MUSIC_MAP = Path(os.environ.get("MUSIC_MAP_DIR", Path.home() / "music-map"))
 DEFAULT_OUT = STUDIO_DIR / "manifests" / "studio_manifest.json"
 
+FLOWING_WAVE_27_REF_REL_URL = "./assets/refs/flowing_wave_27_beats_vocals.mp3"
+FLOWING_WAVE_27_REF_PUBLIC_URL = (
+    "https://billtribble.github.io/music-style-studio/assets/refs/flowing_wave_27_beats_vocals.mp3"
+)
+FLOWING_WAVE_27_REF_START_SEC = 2049.0  # 34:09 in 35:23.70 lossless master (beats + vocals climax)
+FLOWING_WAVE_27_REF_END_SEC = 2079.0  # 34:39 (ends 44.7s before end, prior to 34:45 outro fade)
+FLOWING_WAVE_27_REF_DURATION_SEC = 30.0
+FLOWING_WAVE_27_REF_PEAKS = [
+    75, 73, 77, 83, 78, 80, 70, 72, 65, 77, 80, 77, 80, 96, 93, 100,
+    96, 66, 65, 68, 44, 52, 58, 43, 57, 72, 50, 59, 54, 81, 72, 86,
+    77, 78, 81, 87, 71, 79, 83, 73, 83, 81, 69, 72, 64, 74, 74, 69,
+    75, 82, 85, 77, 85, 83, 77, 71, 81, 70, 68, 77, 71, 68, 69, 72,
+    62, 72, 72, 65, 78, 70, 70, 74, 66, 82, 74, 71, 74, 68, 70, 83,
+    90, 77, 75, 71, 83, 82, 75, 87, 76, 78, 85, 88, 84, 83, 77, 65,
+]
+
 FLOWING_WAVE_27_MASTER = {
     "id": "flowing_wave_27",
     "music_map_id": "ecstatic_wave_1",
@@ -33,6 +49,12 @@ FLOWING_WAVE_27_MASTER = {
     "format": "FLAC 44.1 kHz / 16-bit stereo",
     "size_mb": 216.0,
     "has_lossless": True,
+    "ref_clip_url": FLOWING_WAVE_27_REF_REL_URL,
+    "ref_public_url": FLOWING_WAVE_27_REF_PUBLIC_URL,
+    "ref_start_sec": FLOWING_WAVE_27_REF_START_SEC,
+    "ref_end_sec": FLOWING_WAVE_27_REF_END_SEC,
+    "ref_duration_sec": FLOWING_WAVE_27_REF_DURATION_SEC,
+    "ref_window_label": "34:09 – 34:39",
 }
 
 EXTRA_CORE_SINGLES = {
@@ -175,6 +197,18 @@ def build_manifest(music_map_dir: Path) -> dict:
     fw_ser["released"] = True
     fw_ser["track_num"] = 1
     fw_ser["has_lossless"] = True
+    fw_ser["duration_sec"] = FLOWING_WAVE_27_MASTER["duration_sec"]
+    fw_ser["duration_label"] = fmt_mmss(FLOWING_WAVE_27_MASTER["duration_sec"])
+    fw_ser["bpm"] = 125.0
+    fw_ser["preview_start_sec"] = FLOWING_WAVE_27_REF_START_SEC
+    fw_ser["preview_dur_sec"] = FLOWING_WAVE_27_REF_DURATION_SEC
+    fw_ser["preview_url"] = FLOWING_WAVE_27_REF_REL_URL
+    fw_ser["ref_clip_url"] = FLOWING_WAVE_27_REF_REL_URL
+    fw_ser["ref_public_url"] = FLOWING_WAVE_27_REF_PUBLIC_URL
+    fw_ser["ref_start_sec"] = FLOWING_WAVE_27_REF_START_SEC
+    fw_ser["ref_end_sec"] = FLOWING_WAVE_27_REF_END_SEC
+    fw_ser["ref_duration_sec"] = FLOWING_WAVE_27_REF_DURATION_SEC
+    fw_ser["peaks"] = list(FLOWING_WAVE_27_REF_PEAKS)
     ew_tracks.append(fw_ser)
 
     for extra_num, extra_tid in ((2, "ecstatic_wave_4"), (3, "sketches_2026_1")):
@@ -440,7 +474,7 @@ def build_manifest(music_map_dir: Path) -> dict:
             "key_label": ser["key_label"],
             "style_tags": ser["style_tags"],
             "stream_url": ser["stream_url"],
-            "preview_url": ser["preview_url"],
+            "preview_url": FLOWING_WAVE_27_REF_PUBLIC_URL if tid == "flowing_wave_27" else ser["preview_url"],
             "caption": caption,
         })
 

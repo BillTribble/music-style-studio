@@ -1070,7 +1070,85 @@ def main() -> None:
         assert r_miss_eval.status_code == 404
         assert mod.models_volume.reload.aio_calls >= reloads_before_miss + 1, "Initial file miss must force un-debounced volume reload!"
 
-    print("ALL 26 ASYNC, ZIP DOWNLOAD, REAL HEARTMULA-3B, STABLE AUDIO DIT LORA, AUDIO2AUDIO, FAULT ISOLATION & EVAL CHECKS PASSED!")
+        # 26. `flowing_wave_27` late-track beats+vocals reference excerpt (`34:09-34:39`, `2049.0s`, `30.0s`) across manifest, generate & eval Sweep 2 (task-1183)
+        fw_master_meta = manifest["flowing_wave_27_master"]
+        fw_picker_meta = next(t for t in manifest["picker_tracks"] if t["id"] == "flowing_wave_27")
+        assert fw_master_meta["ref_start_sec"] == 2049.0 and fw_master_meta["ref_duration_sec"] == 30.0, fw_master_meta
+        assert fw_picker_meta["ref_start_sec"] == 2049.0 and fw_picker_meta["ref_duration_sec"] == 30.0, fw_picker_meta
+        assert fw_picker_meta["preview_start_sec"] == 2049.0 and fw_picker_meta["preview_dur_sec"] == 30.0, fw_picker_meta
+        assert fw_picker_meta["preview_url"] == "./assets/refs/flowing_wave_27_beats_vocals.mp3"
+        assert fw_picker_meta["ref_clip_url"] == "./assets/refs/flowing_wave_27_beats_vocals.mp3"
+
+        committed_fw_mp3 = REPO_ROOT / "assets" / "refs" / "flowing_wave_27_beats_vocals.mp3"
+        assert committed_fw_mp3.is_file() and committed_fw_mp3.stat().st_size > 500_000, committed_fw_mp3
+
+        fw_eval_req = mod.build_flowing_wave_eval_ref_request(manifest)
+        assert fw_eval_req["reference_track"]["window_start_sec"] == 2049, fw_eval_req
+        assert fw_eval_req["reference_track"]["window_sec"] == 30, fw_eval_req
+        assert "flowing_wave_27_beats_vocals.mp3" in fw_eval_req["reference_track"]["stream_url"], fw_eval_req
+
+        with tempfile.TemporaryDirectory() as ref_td:
+            ref_tdir = Path(ref_td)
+            # Simulate a short/stale 8s `flowing_wave_27.wav` on Volume (< 2054s): resolver must skip it and decode the 30.0s beats+vocals clip!
+            tracks_dir = Path(td) / "tracks"
+            tracks_dir.mkdir(parents=True, exist_ok=True)
+            stale_vol_wav = tracks_dir / "flowing_wave_27.wav"
+            stale_raw = base64.b64decode(mod.synth_warm_chord_wav_data_uri(220.0, 100, seconds=8.0, sr=22050).split(",", 1)[1])
+            stale_vol_wav.write_bytes(stale_raw)
+
+            resolved_eval_wav = mod._resolve_reference_wav_for_request(fw_eval_req, manifest, ref_tdir, Path(td))
+            assert resolved_eval_wav is not None and resolved_eval_wav.is_file()
+            eval_wav_dur = mod._wav_duration_sec(resolved_eval_wav)
+            assert 29.8 <= eval_wav_dur <= 30.2, f"Expected ~30.0s beats+vocals WAV, got {eval_wav_dur:.2f}s"
+            wav_arr, wav_sr = sf.read(str(resolved_eval_wav), dtype="float32", always_2d=True)
+            assert wav_sr == 44100 and wav_arr.shape[1] == 2
+            # Confirm strong energy across start, middle, and end (no intro silence, no outro fade-out)
+            for seg_label, s0, s1 in (("head", 1, 6), ("mid", 12, 18), ("tail", 24, 29)):
+                seg_rms = float(np.sqrt(np.mean(wav_arr[s0 * wav_sr : s1 * wav_sr] ** 2)))
+                assert seg_rms > 0.12, f"Expected energetic beats+vocals in {seg_label}, got RMS={seg_rms:.4f}"
+
+            # Verify browser `audio_b64` pass-through with `window_start_sec=2049, window_sec=30` preserves full 30.0s clip
+            b64_mp3 = base64.b64encode(committed_fw_mp3.read_bytes()).decode("ascii")
+            clean_browser_fw = mod.sanitize_generation_request({
+                "slice_id": "flowing_wave_27",
+                "input_mode": "ref_track",
+                "duration_sec": 30,
+                "reference_track": {
+                    "id": "flowing_wave_27",
+                    "title": "Flowing Wave 27",
+                    "stream_url": fw_picker_meta["ref_public_url"],
+                    "window_start_sec": 2049,
+                    "window_sec": 30,
+                    "audio_b64": b64_mp3,
+                    "audio_mime": "audio/mpeg",
+                },
+            })
+            assert clean_browser_fw["reference_track"]["window_start_sec"] == 2049
+            assert clean_browser_fw["reference_track"]["window_sec"] == 30
+            resolved_browser_wav = mod._resolve_reference_wav_for_request(
+                clean_browser_fw, manifest, ref_tdir / "browser", Path(td)
+            )
+            assert resolved_browser_wav is not None and 29.8 <= mod._wav_duration_sec(resolved_browser_wav) <= 30.2
+
+            # Verify a full-length (>= 2100s) master WAV on Volume slices at `start_sec=2049.0, duration_sec=30.0` (never 0.0s)
+            decode_calls = []
+            orig_decode = mod.decode_audio_to_wav
+            orig_wav_dur = mod._wav_duration_sec
+            try:
+                mod._wav_duration_sec = lambda p: 2123.7 if Path(p).name == "flowing_wave_27.wav" else orig_wav_dur(p)
+
+                def spy_decode(src_path, dst_wav, sample_rate=44100, channels=2, start_sec=None, duration_sec=None):
+                    decode_calls.append((Path(src_path).name, start_sec, duration_sec))
+                    return orig_decode(committed_fw_mp3, dst_wav, sample_rate=sample_rate, channels=channels, start_sec=0.0, duration_sec=duration_sec)
+
+                mod.decode_audio_to_wav = spy_decode
+                mod._resolve_reference_wav_for_request(fw_eval_req, manifest, ref_tdir / "full_vol", Path(td))
+            finally:
+                mod.decode_audio_to_wav = orig_decode
+                mod._wav_duration_sec = orig_wav_dur
+            assert decode_calls == [("flowing_wave_27.wav", 2049.0, 30.0)], decode_calls
+
+    print("ALL 27 ASYNC, FLOWING WAVE 27 BEATS+VOCALS REF, ZIP DOWNLOAD, REAL HEARTMULA-3B, STABLE AUDIO DIT LORA & EVAL CHECKS PASSED!")
 
 
 if __name__ == "__main__":

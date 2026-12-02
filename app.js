@@ -2054,12 +2054,52 @@
     });
   }
 
+  function isPreSlicedRefTrack(tr) {
+    return Boolean(tr && !tr.isCustom && tr.ref_clip_url);
+  }
+
+  function defaultWindowStartForTrack(tr) {
+    if (!tr) return 0;
+    if (isPreSlicedRefTrack(tr)) {
+      return Math.max(0, Math.round(Number(tr.ref_start_sec ?? tr.preview_start_sec ?? 0)));
+    }
+    return Math.min(
+      Math.round(tr.preview_start_sec || 0),
+      Math.max(0, Math.floor((tr.duration_sec || 20) - 20))
+    );
+  }
+
+  async function fetchPreSlicedRefAudioB64(tr) {
+    if (!isPreSlicedRefTrack(tr)) return '';
+    if (typeof tr._cachedRefB64 === 'string' && tr._cachedRefB64) {
+      return tr._cachedRefB64;
+    }
+    const url = tr.ref_clip_url || tr.preview_url || tr.ref_public_url || '';
+    if (!url) return '';
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) return '';
+      const buf = await resp.arrayBuffer();
+      if (!buf || buf.byteLength === 0) return '';
+      const b64 = arrayBufferToBase64(buf);
+      if (b64) {
+        tr._cachedRefB64 = b64;
+      }
+      return b64 || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   function renderTrackList() {
     const list = document.getElementById('trackList');
     if (!list) return;
     const tracks = filteredTracks();
     if (!state.selectedTrackId || !tracks.some((x) => x.id === state.selectedTrackId)) {
       state.selectedTrackId = tracks.length > 0 ? tracks[0].id : null;
+      if (tracks.length > 0) {
+        state.windowStartSec = defaultWindowStartForTrack(tracks[0]);
+      }
     }
     list.innerHTML = tracks
       .map((t) => {
@@ -2120,10 +2160,7 @@
         state.selectedTrackId = nextId;
         const tr = findPickerTrack(state.selectedTrackId);
         if (tr) {
-          state.windowStartSec = Math.min(
-            Math.round(tr.preview_start_sec || 0),
-            Math.max(0, Math.floor(tr.duration_sec - 20))
-          );
+          state.windowStartSec = defaultWindowStartForTrack(tr);
           if (tr.bpm) {
             document.getElementById('bpmInput').value = Math.round(tr.bpm || 120);
           }
@@ -2182,11 +2219,28 @@
     document.getElementById('selectedRefTitle').textContent = tr.title;
 
     const slider = document.getElementById('windowStartRange');
-    const maxStart = Math.max(0, Math.floor(tr.duration_sec - 20));
-    slider.max = String(maxStart);
-    slider.value = String(Math.min(state.windowStartSec, maxStart));
-    const winStart = Number(slider.value);
-    const winEnd = Math.min(tr.duration_sec, winStart + 20);
+    const preSliced = isPreSlicedRefTrack(tr);
+    let winStart = 0;
+    let winEnd = 20;
+    if (preSliced) {
+      const refStart = defaultWindowStartForTrack(tr);
+      const refDur = Math.max(5, Math.round(Number(tr.ref_duration_sec || tr.preview_dur_sec || 30)));
+      state.windowStartSec = refStart;
+      slider.min = String(refStart);
+      slider.max = String(refStart);
+      slider.value = String(refStart);
+      slider.disabled = true;
+      winStart = refStart;
+      winEnd = Math.min(tr.duration_sec || refStart + refDur, refStart + refDur);
+    } else {
+      const maxStart = Math.max(0, Math.floor(tr.duration_sec - 20));
+      slider.disabled = false;
+      slider.min = '0';
+      slider.max = String(maxStart);
+      slider.value = String(Math.min(state.windowStartSec, maxStart));
+      winStart = Number(slider.value);
+      winEnd = Math.min(tr.duration_sec, winStart + 20);
+    }
     document.getElementById('windowReadout').textContent = fmtSec(winStart) + ' – ' + fmtSec(winEnd);
 
     const peaks = tr.peaks && tr.peaks.length ? tr.peaks.slice(0, 56) : Array.from({ length: 48 }, () => 45);
@@ -2194,7 +2248,7 @@
     strip.innerHTML = peaks
       .map((p, idx) => {
         const posSec = (idx / peaks.length) * tr.duration_sec;
-        const inWin = posSec >= winStart && posSec <= winEnd;
+        const inWin = preSliced ? true : posSec >= winStart && posSec <= winEnd;
         const h = Math.max(10, Math.min(100, p));
         return '<span class="wf-bar' + (inWin ? ' in-window' : '') + '" style="height:' + h + '%"></span>';
       })
@@ -3077,11 +3131,19 @@
       );
 
       const refLoadedForSelected = Boolean(refEl && state.loadedRefTrackId === tr.id && refEl.src);
+      const preSliced = isPreSlicedRefTrack(tr);
+      const fallbackDur = preSliced
+        ? Number(tr.ref_duration_sec || tr.preview_dur_sec || 30)
+        : tr.duration_sec || 30;
       const totalDur =
         refLoadedForSelected && Number.isFinite(refEl.duration) && refEl.duration > 0
           ? refEl.duration
-          : tr.duration_sec || 30;
-      const curSec = refLoadedForSelected ? refEl.currentTime || 0 : state.windowStartSec || 0;
+          : fallbackDur;
+      const curSec = refLoadedForSelected
+        ? refEl.currentTime || 0
+        : preSliced
+          ? 0
+          : state.windowStartSec || 0;
       const ratio = totalDur > 0 ? clamp(curSec / totalDur, 0, 1) : 0;
       const showRefPlayhead = Boolean(
         refLoadedForSelected && (!refEl.paused || curSec > 0 || state.activeRefPlaybackId === tr.id)
@@ -3882,18 +3944,29 @@
     if (state.inputMode === 'ref_track' && state.selectedTrackId) {
       const tr = findPickerTrack(state.selectedTrackId);
       if (tr) {
+        const preSliced = isPreSlicedRefTrack(tr);
+        const refWinStart = preSliced ? defaultWindowStartForTrack(tr) : state.windowStartSec;
+        const refWinSec = preSliced
+          ? Math.max(5, Math.min(30, Math.round(Number(tr.ref_duration_sec || 30))))
+          : 20;
         refPayload = {
           id: tr.id,
           title: tr.title,
-          stream_url: tr.isCustom ? '' : tr.stream_url || '',
-          window_start_sec: state.windowStartSec,
-          window_sec: 20,
+          stream_url: tr.isCustom ? '' : (preSliced ? tr.ref_public_url || tr.stream_url || '' : tr.stream_url || ''),
+          window_start_sec: refWinStart,
+          window_sec: refWinSec,
         };
         if (tr.isCustom) {
           customRefClipB64 = await extractCustomRefWindowB64(tr, state.windowStartSec, 20);
           if (customRefClipB64) {
             refPayload.audio_b64 = customRefClipB64;
             refPayload.audio_mime = 'audio/wav';
+          }
+        } else if (preSliced) {
+          const preSlicedB64 = await fetchPreSlicedRefAudioB64(tr);
+          if (preSlicedB64) {
+            refPayload.audio_b64 = preSlicedB64;
+            refPayload.audio_mime = 'audio/mpeg';
           }
         }
       }
@@ -5950,13 +6023,30 @@
     function ensureRefTrackLoaded(tr, initialSeekSec) {
       if (!audioEl || !tr) return;
       if (state.loadedRefTrackId === tr.id && audioEl.src) return;
-      const primaryUrl = tr.isCustom ? tr.objectUrl : tr.stream_url || tr.preview_url || '';
-      const fallbackUrl = !tr.isCustom && tr.stream_url && tr.preview_url ? tr.preview_url : '';
+      const preSliced = isPreSlicedRefTrack(tr);
+      const primaryUrl = tr.isCustom
+        ? tr.objectUrl
+        : preSliced
+          ? tr.ref_clip_url || tr.preview_url || tr.ref_public_url || ''
+          : tr.stream_url || tr.preview_url || '';
+      const fallbackUrl = !tr.isCustom
+        ? preSliced
+          ? tr.ref_public_url && tr.ref_public_url !== primaryUrl
+            ? tr.ref_public_url
+            : ''
+          : tr.stream_url && tr.preview_url
+            ? tr.preview_url
+            : ''
+        : '';
+      const seekSec = preSliced
+        ? Math.max(0, (typeof initialSeekSec === 'number' ? initialSeekSec : 0) - defaultWindowStartForTrack(tr))
+        : typeof initialSeekSec === 'number' && initialSeekSec > 0
+          ? initialSeekSec
+          : 0;
       state.loadedRefTrackId = tr.id;
       state.activeRefPlaybackId = tr.id;
       audioEl.dataset.fallbackUrl = fallbackUrl;
-      audioEl.dataset.pendingSeek =
-        typeof initialSeekSec === 'number' && initialSeekSec > 0 ? String(initialSeekSec) : '';
+      audioEl.dataset.pendingSeek = seekSec > 0 ? String(seekSec) : '';
       audioEl.src = primaryUrl;
     }
 
@@ -6070,7 +6160,9 @@
       const total =
         Number.isFinite(audioEl.duration) && audioEl.duration > 0
           ? audioEl.duration
-          : tr.duration_sec || 30;
+          : isPreSlicedRefTrack(tr)
+            ? Number(tr.ref_duration_sec || tr.preview_dur_sec || 30)
+            : tr.duration_sec || 30;
       const targetSec = ratio * total;
       if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
         try {

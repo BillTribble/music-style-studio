@@ -78,6 +78,74 @@ h1, h2, h3, .brand-title, .lane-title {
   flex-wrap: wrap;
 }
 
+.autoplay-toggle {
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 13px 8px 10px;
+  font-family: var(--font-family-body);
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.autoplay-toggle * {
+  pointer-events: none;
+}
+
+@media (hover: hover) {
+  .autoplay-toggle:hover {
+    background: var(--md-sys-color-surface-container-highest);
+    color: var(--md-sys-color-on-surface);
+  }
+
+  .autoplay-toggle.is-on:hover {
+    background: color-mix(in srgb, var(--md-sys-color-primary) 18%, var(--md-sys-color-primary-container));
+  }
+}
+
+.autoplay-toggle.is-on {
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.autoplay-switch-track {
+  position: relative;
+  width: 24px;
+  height: 14px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--md-sys-color-on-surface-variant) 34%, transparent);
+  flex-shrink: 0;
+  transition: background-color 140ms ease;
+}
+
+.autoplay-toggle.is-on .autoplay-switch-track {
+  background: var(--md-sys-color-primary);
+}
+
+.autoplay-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--md-sys-color-surface-container-lowest);
+  transition: transform 140ms ease, background-color 140ms ease;
+}
+
+.autoplay-toggle.is-on .autoplay-switch-thumb {
+  transform: translateX(10px);
+  background: var(--md-sys-color-on-primary);
+}
+
 .modal-anchor {
   position: relative;
 }
@@ -1049,6 +1117,11 @@ html:not([data-theme-mode='light']):not([data-theme-mode='dark']) #theme-toggle-
     min-width: 44px;
     min-height: 44px;
   }
+
+  .autoplay-toggle,
+  .backend-status {
+    min-height: 40px;
+  }
 }
 
 /* Right Stage — 4 Audition Engine Cards */
@@ -1277,9 +1350,27 @@ html:not([data-theme-mode='light']):not([data-theme-mode='dark']) #theme-toggle-
   cursor: pointer;
 }
 
-.play-circle-btn.is-ready {
+.play-circle-btn > *,
+.row-icon-btn > *,
+.eval-icon-btn > *,
+.icon-circle-btn > * {
+  pointer-events: none;
+}
+
+.play-circle-btn.is-ready,
+.play-circle-btn.is-loading {
   background: var(--md-sys-color-primary);
   color: var(--md-sys-color-on-primary);
+}
+
+.play-spinner-svg {
+  animation: studio-spin 720ms linear infinite;
+}
+
+@keyframes studio-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .play-circle-btn:disabled {
@@ -1310,6 +1401,11 @@ html:not([data-theme-mode='light']):not([data-theme-mode='dark']) #theme-toggle-
     height: 44px;
     min-width: 44px;
     min-height: 44px;
+  }
+
+  .autoplay-toggle,
+  .backend-status {
+    min-height: 40px;
   }
 }
 
@@ -1480,6 +1576,10 @@ select.eval-filter-select {
   background: color-mix(in srgb, var(--md-sys-color-primary-container) 56%, transparent);
 }
 
+.eval-row.is-loading-row {
+  background: color-mix(in srgb, var(--md-sys-color-primary-container) 36%, transparent);
+}
+
 .eval-row.is-focused-row {
   outline: 2px solid var(--md-sys-color-primary);
   outline-offset: -2px;
@@ -1497,10 +1597,10 @@ select.eval-filter-select {
 }
 
 .eval-play-btn {
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  min-height: 34px;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
 }
 
 .eval-mini-waveform {
@@ -1582,10 +1682,10 @@ select.eval-filter-select {
 .eval-icon-btn {
   appearance: none;
   border: 0;
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  min-height: 34px;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
   border-radius: 50%;
   background: transparent;
   color: var(--md-sys-color-on-surface-variant);

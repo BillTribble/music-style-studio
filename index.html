@@ -39,6 +39,10 @@
         </div>
       </div>
       <div class="topbar-actions">
+        <button type="button" class="autoplay-toggle is-on" id="autoplayToggleBtn" role="switch" aria-checked="true" title="Autoplay next track">
+          <span class="autoplay-switch-track" aria-hidden="true"><span class="autoplay-switch-thumb"></span></span>
+          <span class="autoplay-label">Autoplay</span>
+        </button>
         <div class="modal-anchor">
           <button type="button" class="backend-status" id="modalStatusBtn" aria-haspopup="dialog" aria-expanded="false">
             <span class="status-dot" aria-hidden="true"></span>
@@ -131,7 +135,7 @@
             <div class="track-list" id="trackList" role="listbox" aria-label="Reference tracks"></div>
             <div class="selected-ref-bar" id="selectedRefBar" hidden>
               <div class="selected-ref-top">
-                <button type="button" class="play-circle-btn is-ready ref-play-btn" id="previewPlayBtn" aria-label="Play reference track" title="Play">
+                <button type="button" class="play-circle-btn is-ready ref-play-btn" id="previewPlayBtn" data-icon-state="play" aria-label="Play reference track" title="Play">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5z"/></svg>
                 </button>
                 <div class="selected-ref-meta">

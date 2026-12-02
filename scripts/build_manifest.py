@@ -537,8 +537,8 @@ def build_manifest(music_map_dir: Path) -> dict:
             {
                 "lane_id": "lane_2_stable_audio_lora",
                 "title": "Stable Audio Open",
-                "role": "44.1 kHz stereo LoRA · HF_TOKEN",
-                "base_role": "44.1 kHz stereo · HF_TOKEN",
+                "role": "44.1 kHz stereo LoRA",
+                "base_role": "44.1 kHz stereo",
                 "default_enabled": False,
                 "supports_prompt_only": True,
                 "supports_reference_audio": True,

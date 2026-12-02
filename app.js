@@ -387,7 +387,10 @@
     if (stage) {
       if (state.blindShuffle) {
         stage = stage
-          .replace(/ACE-Step(?: 1\.5)?|Stable Audio(?: Open)?|AudioLDM2|HeartMuLa|MusicGen(?:\s*Melody|\s*\(Zero-shot\)|-Style)*/gi, 'model')
+          .replace(
+            /ACE-Step(?: 1\.5)?|Stable Audio(?: Open)?|AudioLDM2|HeartMuLa(?:-oss-3B|\s*3B)?|MusicGen(?:\s*Melody|\s*\(Zero-shot\)|-Style)*/gi,
+            'model'
+          )
           .replace(/\s{2,}/g, ' ');
       }
       const cleanStage = stage.replace(/[.…]+$/, '').replace(/\s*·\s*/g, ' ');
@@ -2177,7 +2180,9 @@
             : '…'
           : rendered && rendered.needs_hf_token
             ? 'Needs HF_TOKEN'
-            : state.generating
+            : rendered && rendered.status === 'error'
+              ? 'Error'
+              : state.generating
               ? formatPendingLaneTimeLabel(lane.lane_id)
               : isEnabled
                 ? '—'

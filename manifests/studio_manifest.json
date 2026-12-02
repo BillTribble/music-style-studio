@@ -9901,8 +9901,8 @@
     {
       "lane_id": "lane_2_stable_audio_lora",
       "title": "Stable Audio Open",
-      "role": "44.1 kHz stereo LoRA · HF_TOKEN",
-      "base_role": "44.1 kHz stereo · HF_TOKEN",
+      "role": "44.1 kHz stereo LoRA",
+      "base_role": "44.1 kHz stereo",
       "default_enabled": false,
       "supports_prompt_only": true,
       "supports_reference_audio": true,

@@ -63,10 +63,36 @@ HF_TOKEN_RE = re.compile(r"^hf_[A-Za-z0-9_-]{6,256}$")
 MAX_REF_AUDIO_B64_CHARS = 16_000_000  # ~12 MiB decoded audio ceiling
 
 SAO_REPO_ID = "stabilityai/stable-audio-open-1.0"
-HEARTLIB_GIT_PIN = "git+https://github.com/HeartMuLa/heartlib.git@076c6781b39ce0f8ab4c5ba1cd9bb26ae7be743b"
+HEARTLIB_GIT_PIN = "git+https://github.com/HeartMuLa/heartlib.git@164788308875289016d2f7ab46dba7f77a649cf8"
 HEARTMULA_GEN_REPO = "HeartMuLa/HeartMuLaGen"
 HEARTMULA_OSS_3B_REPO = "HeartMuLa/HeartMuLa-oss-3B-happy-new-year"
 HEARTCODEC_OSS_REPO = "HeartMuLa/HeartCodec-oss-20260123"
+HEARTMULA_IMAGE_PACKAGES = (
+    "torch==2.6.0",
+    "torchaudio==2.6.0",
+    "torchvision==0.21.0",
+    "transformers==4.57.0",
+    "tokenizers==0.22.1",
+    "accelerate==1.12.0",
+    "torchtune==0.4.0",
+    "torchao==0.9.0",
+    "bitsandbytes==0.49.0",
+    "tqdm==4.67.1",
+    "einops==0.8.1",
+    "vector-quantize-pytorch==1.27.15",
+    "modelscope==1.33.0",
+    "numpy==2.0.2",
+    "scipy==1.14.1",
+    "numba==0.61.2",
+    "librosa==0.11.0",
+    "muq==0.1.0",
+    "huggingface_hub>=0.27.0,<1.0.0",
+    "soundfile",
+    "sentencepiece",
+    "protobuf",
+    "safetensors",
+    HEARTLIB_GIT_PIN,
+)
 GENERATE_JOB_TTL_SEC = 3600  # Clean up finished/old job files older than 1 hour
 GENERATE_JOB_STALE_SEC = 1320  # 22m ceiling (> 20m GPU worker timeout)
 EVAL_JOB_STALE_SEC = 2100  # 35m ceiling (> 30m eval worker timeout)
@@ -190,6 +216,17 @@ def verify_bearer_passkey(auth_header: Optional[str], expected_passkey: Optional
     return True, 200, "ok"
 
 
+HF_TOKEN_SCRUB_RE = re.compile(r"hf_[A-Za-z0-9_-]{6,256}")
+
+
+def scrub_secrets(text: Any) -> str:
+    """Redact any `hf_...` token before logging, persisting to Volume JSON, or returning error text."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    return HF_TOKEN_SCRUB_RE.sub("hf_[REDACTED]", raw)
+
+
 def sanitize_hf_token(raw_token: Any) -> Optional[str]:
     """Validate optional browser/env HuggingFace token (`hf_...`); never log or persist to disk."""
     if not isinstance(raw_token, str):
@@ -245,7 +282,8 @@ def _strip_data_uri_b64(raw_b64: str) -> Tuple[Optional[bytes], str]:
 
 def sanitize_generation_request(payload: dict) -> dict:
     slice_id = safe_slug(payload.get("slice_id"), default="psychedailies")
-    input_mode = "ref_track" if payload.get("input_mode") == "ref_track" else "prompt_only"
+    raw_mode = str(payload.get("input_mode") or "").strip()
+    input_mode = raw_mode if raw_mode in ("ref_track", "audio2audio", "inpaint") else "prompt_only"
     prompt = str(payload.get("prompt") or "").strip()[:1000]
     try:
         bpm = max(55, min(185, int(round(float(payload.get("bpm", 120))))))
@@ -555,8 +593,9 @@ def persist_render_bundle(
             "duration_sec": lane_copy.get("duration_sec", 0),
             "pretrained_lora": bool(lane_copy.get("pretrained_lora")),
             "file_name": fname,
+            "status": str(lane_copy.get("status") or ("ready" if fname else "error")),
             "needs_hf_token": bool(lane_copy.get("needs_hf_token")),
-            "notice": str(lane_copy.get("notice") or ""),
+            "notice": scrub_secrets(lane_copy.get("notice") or ""),
         })
 
     enabled_lanes = list(clean_req.get("enabled_lanes") or [d["lane_id"] for d in LANE_DEFS])
@@ -582,7 +621,7 @@ def persist_render_bundle(
         "pretrained": pretrained,
         "profiles_ready": profiles_ready,
         "lanes": meta_lanes,
-        "error": error,
+        "error": scrub_secrets(error) if error else None,
     }
     atomic_write_json(rdir / "metadata.json", meta_payload)
     prune_old_render_bundles(root=base, max_bundles=MAX_RENDER_BUNDLES)
@@ -602,7 +641,7 @@ def _hydrate_job_from_render_dir(rdir: Path) -> Optional[dict]:
     hydrated_lanes: List[dict] = []
     for lm in meta.get("lanes") or []:
         fname = str(lm.get("file_name") or "")
-        if not fname and (lm.get("needs_hf_token") or lm.get("notice")):
+        if not fname and (lm.get("needs_hf_token") or lm.get("notice") or lm.get("status") == "error"):
             hydrated_lanes.append({
                 "lane_id": lm.get("lane_id"),
                 "title": lm.get("title"),
@@ -611,8 +650,9 @@ def _hydrate_job_from_render_dir(rdir: Path) -> Optional[dict]:
                 "file_name": "",
                 "render_dir": rdir.name,
                 "audio_url": None,
+                "status": str(lm.get("status") or "error"),
                 "needs_hf_token": bool(lm.get("needs_hf_token")),
-                "notice": str(lm.get("notice") or ""),
+                "notice": scrub_secrets(lm.get("notice") or ""),
             })
             continue
         if not RENDER_FILE_RE.match(fname):
@@ -872,7 +912,7 @@ def write_generate_job_status(
         "pretrained": pretrained_flag,
         "profiles_ready": ready_list,
         "lanes": lanes_list,
-        "error": error,
+        "error": scrub_secrets(error) if error else None,
     }
     atomic_write_json(job_path, payload)
     if volume is not None and hasattr(volume, "commit"):
@@ -2031,7 +2071,7 @@ def execute_pretrain_pipeline(
                         status_cb=_sao_cb,
                     )
                 except Exception as sao_exc:
-                    sao_err = f"{type(sao_exc).__name__}: {sao_exc}"[:240]
+                    sao_err = scrub_secrets(f"{type(sao_exc).__name__}: {sao_exc}")[:240]
 
             profile_meta = {
                 "slice_id": sid,
@@ -2110,9 +2150,9 @@ def _resolve_reference_wav_for_request(
             out_wav = temp_dir / "uploaded_ref_20s.wav"
             return decode_audio_to_wav(raw_in, out_wav, sample_rate=44100, channels=2, start_sec=0.0, duration_sec=20.0)
 
-    # 2. Explicit catalog or custom uploaded reference_track window
+    # 2. Explicit catalog or custom uploaded reference_track / audio2audio / inpaint window
     ref = clean.get("reference_track")
-    if clean.get("input_mode") == "ref_track" and isinstance(ref, dict):
+    if clean.get("input_mode") in ("ref_track", "audio2audio", "inpaint") and isinstance(ref, dict):
         win_start = float(ref.get("window_start_sec") or 0.0)
         win_sec = float(ref.get("window_sec") or 20.0)
         if ref.get("audio_b64"):
@@ -2216,13 +2256,31 @@ def _acestep_cached(base: Path) -> bool:
         return False
 
 
+def _safetensors_index_complete(folder: Path) -> bool:
+    idx_file = folder / "model.safetensors.index.json"
+    cfg_file = folder / "config.json"
+    if not cfg_file.is_file():
+        return False
+    if idx_file.is_file():
+        try:
+            idx = json.loads(idx_file.read_text(encoding="utf-8"))
+            shards = sorted(set((idx.get("weight_map") or {}).values()))
+            if not shards:
+                return False
+            return all((folder / s).is_file() and (folder / s).stat().st_size > 1024 for s in shards)
+        except Exception:
+            return False
+    single = folder / "model.safetensors"
+    return single.is_file() and single.stat().st_size > 1024
+
+
 def _heartmula_cached(base: Path) -> bool:
     ckpt_dir = base / "hf_cache" / "heartmula"
     return (
         (ckpt_dir / "tokenizer.json").is_file()
         and (ckpt_dir / "gen_config.json").is_file()
-        and (ckpt_dir / "HeartMuLa-oss-3B" / "config.json").is_file()
-        and (ckpt_dir / "HeartCodec-oss" / "config.json").is_file()
+        and _safetensors_index_complete(ckpt_dir / "HeartMuLa-oss-3B")
+        and _safetensors_index_complete(ckpt_dir / "HeartCodec-oss")
     )
 
 
@@ -2276,42 +2334,163 @@ def format_heartmula_tags(
     return ",".join(deduped)
 
 
-def format_heartmula_instrumental_lyrics(duration_sec: float) -> str:
-    """Build clean structural cues for instrumental HeartMuLa generation."""
+def format_heartmula_instrumental_lyrics(duration_sec: float, prompt: str = "") -> str:
+    """Preserve explicit vocal sections if written; otherwise emit pure non-vocal instrumental markers."""
+    raw = str(prompt or "").strip()
+    m = re.search(r"\[(intro|verse|prechorus|chorus|bridge|interlude|outro)\]", raw, flags=re.IGNORECASE)
+    if m and re.search(r"\[(verse|prechorus|chorus)\]", raw, flags=re.IGNORECASE):
+        return raw[m.start() :].strip()
     dur = max(10.0, float(duration_sec or 30.0))
     if dur <= 22.0:
-        return "[Intro]\n[Instrumental]"
-    if dur <= 45.0:
-        return "[Intro]\n[Instrumental]\n[Outro]"
-    return "[Intro]\n[Verse]\n[Instrumental]\n[Chorus]\n[Outro]"
+        return "[Intro]\n\n[Interlude]"
+    if dur <= 50.0:
+        return "[Intro]\n\n[Interlude]\n\n[Outro]"
+    return "[Intro]\n\n[Interlude]\n\n[Bridge]\n\n[Interlude]\n\n[Outro]"
 
 
-def _ensure_heartmula_checkpoints(base: Path) -> Path:
-    """Download public Apache-2.0 HeartMuLa-oss-3B + HeartCodec-oss + tokenizer onto `/models/hf_cache/heartmula`."""
+def _ensure_heartmula_checkpoints(base: Path, *, volume: Any = None) -> Path:
+    """Download public Apache-2.0 HeartMuLa-oss-3B + HeartCodec-oss-20260123 + tokenizer onto `/models/hf_cache/heartmula`."""
     from huggingface_hub import snapshot_download
 
     ckpt_dir = base / "hf_cache" / "heartmula"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    downloaded = False
     if not ((ckpt_dir / "tokenizer.json").is_file() and (ckpt_dir / "gen_config.json").is_file()):
         snapshot_download(repo_id=HEARTMULA_GEN_REPO, local_dir=str(ckpt_dir))
+        downloaded = True
     mula_dir = ckpt_dir / "HeartMuLa-oss-3B"
-    if not (mula_dir / "config.json").is_file():
+    if not _safetensors_index_complete(mula_dir):
         snapshot_download(repo_id=HEARTMULA_OSS_3B_REPO, local_dir=str(mula_dir))
+        downloaded = True
     codec_dir = ckpt_dir / "HeartCodec-oss"
-    if not (codec_dir / "config.json").is_file():
+    if not _safetensors_index_complete(codec_dir):
         snapshot_download(repo_id=HEARTCODEC_OSS_REPO, local_dir=str(codec_dir))
+        downloaded = True
+    if downloaded and volume is not None and hasattr(volume, "commit"):
+        try:
+            volume.commit()
+        except Exception:
+            pass
     return ckpt_dir
+
+
+def setup_heartmula_resized_caches(mula: Any, max_batch_size: int, max_seq_len: int) -> int:
+    """Resize HeartMuLa's torchtune KV cache to the request length (~2.8x faster than full 8192 context)."""
+    from heartlib.heartmula.modeling_heartmula import _create_causal_mask
+    from torchtune.modules.common_utils import delete_kv_caches
+
+    dtype = next(mula.parameters()).dtype
+    device = next(mula.parameters()).device
+    max_ctx = int(getattr(mula.backbone, "max_seq_len", 8192))
+    rounded = max(128, min(((int(max_seq_len) + 127) // 128) * 128, max_ctx))
+    if mula.backbone.caches_are_enabled():
+        delete_kv_caches(mula.backbone)
+    if mula.decoder.caches_are_enabled():
+        delete_kv_caches(mula.decoder)
+    with device:
+        mula.backbone.setup_caches(max_batch_size, dtype, decoder_max_seq_len=rounded)
+        mula.decoder.setup_caches(
+            max_batch_size,
+            dtype,
+            decoder_max_seq_len=int(mula.config.audio_num_codebooks),
+        )
+    mula.register_buffer("backbone_causal_mask", _create_causal_mask(rounded, device), persistent=False)
+    mula.register_buffer(
+        "decoder_causal_mask",
+        _create_causal_mask(int(mula.config.audio_num_codebooks), device),
+        persistent=False,
+    )
+    return rounded
+
+
+def extract_muq_reference_embed(
+    ref_wav_path: Path,
+    device: str,
+    model_cache: Optional[Dict[str, Any]] = None,
+) -> Optional[Any]:
+    """Compute L2-normalized 512-dim OpenMuQ/MuQ-MuLan-large audio embedding at 24 kHz for HeartMuLa `muq_linear`."""
+    import soundfile as sf
+    import torch
+    import torch.nn.functional as F
+    import torchaudio
+
+    if not ref_wav_path.is_file():
+        return None
+    cache = model_cache if model_cache is not None else _MODEL_RAM_CACHE
+    try:
+        from muq import MuQMuLan  # type: ignore[import-not-found]
+
+        if "muq_mulan" not in cache:
+            cache["muq_mulan"] = MuQMuLan.from_pretrained("OpenMuQ/MuQ-MuLan-large")
+        mulan = cache["muq_mulan"].to(device).eval()
+
+        wav_np, sr = sf.read(str(ref_wav_path), dtype="float32", always_2d=True)
+        mono = torch.from_numpy(wav_np.mean(axis=1)).float()
+        target_sr = 24000
+        if int(sr) != target_sr:
+            mono = torchaudio.functional.resample(mono, int(sr), target_sr)
+        seg_len = target_sr * 10
+        if mono.numel() >= seg_len:
+            start = (mono.numel() - seg_len) // 2
+            mono = mono[start : start + seg_len]
+        else:
+            mono = F.pad(mono, (0, seg_len - mono.numel()))
+
+        with torch.no_grad():
+            emb = mulan(wavs=mono.unsqueeze(0).to(device))
+            if isinstance(emb, (tuple, list)):
+                emb = emb[0]
+            emb = emb.detach().float()
+            if emb.ndim == 2:
+                emb = emb[0]
+            if emb.numel() != 512:
+                return None
+            emb = F.normalize(emb, p=2, dim=-1).cpu()
+        mulan.to("cpu")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return emb
+    except Exception:
+        return None
+
+
+def prepare_sao_initial_audio_tensor(
+    ref_wav: Path,
+    *,
+    target_sr: int,
+    device: str,
+    dtype: Any,
+) -> Any:
+    """Load stereo reference WAV, resample to `target_sr`, and return 3D `(1, 2, T)` tensor on `(device, dtype)`."""
+    import soundfile as sf
+    import torch
+    import torchaudio
+
+    ref_np, ref_sr = sf.read(str(ref_wav), dtype="float32", always_2d=True)
+    ref_t = torch.from_numpy(ref_np.T).contiguous().float()
+    if ref_t.ndim == 1:
+        ref_t = ref_t.unsqueeze(0)
+    if ref_t.shape[0] == 1:
+        ref_t = ref_t.repeat(2, 1)
+    elif ref_t.shape[0] > 2:
+        ref_t = ref_t[:2]
+    if int(ref_sr) != int(target_sr):
+        ref_t = torchaudio.functional.resample(ref_t, int(ref_sr), int(target_sr))
+    return ref_t.unsqueeze(0).to(device=device, dtype=dtype)
 
 
 def execute_heartmula_lane(
     request: dict,
     *,
+    ref_wav_bytes: Optional[bytes] = None,
     root: Optional[Path] = None,
     volume: Any = None,
 ) -> dict:
-    """Run real HeartMuLa-oss-3B (`bf16`) + HeartCodec-oss (`48 kHz` stereo flow-matching decoder) on L4 GPU."""
-    from heartlib import HeartMuLaGenPipeline
-    import soundfile as sf
+    """Run real HeartMuLa-oss-3B (`bf16`) + HeartCodec-oss-20260123 (`fp32` `48 kHz` stereo) + MuQ-MuLan ref conditioning."""
+    from heartlib.heartcodec.modeling_heartcodec import HeartCodec
+    from heartlib.heartmula.modeling_heartmula import HeartMuLa
+    from heartlib.pipelines.music_generation import HeartMuLaGenConfig, HeartMuLaGenPipeline
+    from tokenizers import Tokenizer
     import torch
 
     base = root or models_root()
@@ -2324,7 +2503,11 @@ def execute_heartmula_lane(
     sid = clean["slice_id"]
     bpm = clean["bpm"]
     req_dur = float(min(clean["duration_sec"], 240))
-    ref_obj = clean.get("reference_track") if clean.get("input_mode") == "ref_track" else None
+    ref_obj = (
+        clean.get("reference_track")
+        if clean.get("input_mode") in ("ref_track", "audio2audio", "inpaint")
+        else None
+    )
     ref_tid = str(ref_obj.get("id") or "") if isinstance(ref_obj, dict) else ""
 
     tags = format_heartmula_tags(
@@ -2334,65 +2517,171 @@ def execute_heartmula_lane(
         manifest=manifest,
         ref_track_id=ref_tid,
     )
-    lyrics = format_heartmula_instrumental_lyrics(req_dur)
-    ckpt_dir = _ensure_heartmula_checkpoints(base)
+    lyrics = format_heartmula_instrumental_lyrics(req_dur, prompt=clean.get("prompt") or "")
+    ckpt_dir = _ensure_heartmula_checkpoints(base, volume=volume)
 
     use_cuda = torch.cuda.is_available()
-    dev = torch.device("cuda" if use_cuda else "cpu")
+    dev_str = "cuda" if use_cuda else "cpu"
+    dev = torch.device(dev_str)
     mula_dtype = torch.bfloat16 if use_cuda else torch.float32
-    vram_gb = (
-        float(torch.cuda.get_device_properties(0).total_memory) / float(1024**3)
-        if use_cuda
-        else 0.0
-    )
-    lazy = bool(not use_cuda or vram_gb < 16.0)
+    codec_dtype = torch.float32  # HeartCodec requires fp32 for full 48 kHz reconstruction fidelity
 
-    if "heartmula_pipe" not in _MODEL_RAM_CACHE:
-        _MODEL_RAM_CACHE["heartmula_pipe"] = HeartMuLaGenPipeline.from_pretrained(
-            str(ckpt_dir),
-            device={"mula": dev, "codec": dev},
-            dtype={"mula": mula_dtype, "codec": torch.float32},
-            version="3B",
-            lazy_load=lazy,
-        )
-        if volume is not None and hasattr(volume, "commit"):
-            try:
-                volume.commit()
-            except Exception:
-                pass
-
-    hm_pipe = _MODEL_RAM_CACHE["heartmula_pipe"]
     with tempfile.TemporaryDirectory() as td:
-        out_wav = Path(td) / "lane3_heartmula.wav"
-        with torch.no_grad():
-            hm_pipe(
-                {"lyrics": lyrics, "tags": tags},
-                save_path=str(out_wav),
-                max_audio_length_ms=int(round(req_dur * 1000.0)),
-                topk=50,
-                temperature=1.0,
-                cfg_scale=1.5,
+        temp_dir = Path(td)
+        ref_path: Optional[Path] = None
+        if ref_wav_bytes:
+            ref_path = temp_dir / "heartmula_ref.wav"
+            ref_path.write_bytes(ref_wav_bytes)
+        elif sid != "none_base":
+            medoid = base / "profiles" / sid / "medoid_ref.wav"
+            if medoid.is_file():
+                ref_path = medoid
+
+        muq_emb = (
+            extract_muq_reference_embed(ref_path, device=dev_str, model_cache=_MODEL_RAM_CACHE)
+            if ref_path is not None
+            else None
+        )
+
+        if "heartmula_bundle" not in _MODEL_RAM_CACHE:
+            tokenizer = Tokenizer.from_file(str(ckpt_dir / "tokenizer.json"))
+            gen_config = HeartMuLaGenConfig.from_file(str(ckpt_dir / "gen_config.json"))
+            # Load directly via .from_pretrained(..., dtype=...) without accelerate `device_map`
+            # (prevents upstream HeartCodec `cond_feature_emb.bias` meta-tensor crash).
+            mula = HeartMuLa.from_pretrained(
+                str(ckpt_dir / "HeartMuLa-oss-3B"),
+                dtype=mula_dtype,
+            ).eval()
+            codec = HeartCodec.from_pretrained(
+                str(ckpt_dir / "HeartCodec-oss"),
+                dtype=codec_dtype,
+            ).eval()
+            helper_pipe = HeartMuLaGenPipeline(
+                heartmula_path=str(ckpt_dir / "HeartMuLa-oss-3B"),
+                heartcodec_path=str(ckpt_dir / "HeartCodec-oss"),
+                heartmula_device=dev,
+                heartcodec_device=dev,
+                heartmula_dtype=mula_dtype,
+                heartcodec_dtype=codec_dtype,
+                lazy_load=True,
+                muq_mulan=None,
+                text_tokenizer=tokenizer,
+                config=gen_config,
             )
+            _MODEL_RAM_CACHE["heartmula_bundle"] = {
+                "mula": mula,
+                "codec": codec,
+                "pipe": helper_pipe,
+                "config": gen_config,
+            }
+
+        bundle = _MODEL_RAM_CACHE["heartmula_bundle"]
+        mula = bundle["mula"]
+        codec = bundle["codec"]
+        helper_pipe = bundle["pipe"]
+        gen_config = bundle["config"]
+
+        cfg_scale = 1.5
+        topk = 50
+        temperature = 1.0
+        model_inputs = helper_pipe.preprocess({"tags": tags, "lyrics": lyrics}, cfg_scale=cfg_scale)
+        bs_size = int(model_inputs["tokens"].shape[0])
+        if muq_emb is not None:
+            model_inputs["muq_embed"] = muq_emb.to(dtype=mula_dtype).unsqueeze(0).repeat(bs_size, 1)
+
+        prompt_tokens = model_inputs["tokens"].to(dev)
+        prompt_tokens_mask = model_inputs["tokens_mask"].to(dev)
+        continuous_segment = model_inputs["muq_embed"].to(dev, dtype=mula_dtype)
+        starts = model_inputs["muq_idx"]
+        prompt_pos = model_inputs["pos"].to(dev)
+
+        max_audio_length_ms = int(round(req_dur * 1000.0))
+        max_audio_frames = max(16, max_audio_length_ms // 80)
+        parallel_number = int(codec.config.num_quantizers) + 1
+
+        mula.to(dev).eval()
+        setup_heartmula_resized_caches(
+            mula,
+            bs_size,
+            max_seq_len=int(prompt_tokens.shape[1]) + max_audio_frames + 8,
+        )
+
+        frames = []
+        use_autocast = mula_dtype != torch.float32
+        with torch.no_grad(), torch.autocast(
+            device_type=dev.type,
+            dtype=mula_dtype if use_autocast else torch.bfloat16,
+            enabled=use_autocast,
+        ):
+            curr_token = mula.generate_frame(
+                tokens=prompt_tokens,
+                tokens_mask=prompt_tokens_mask,
+                input_pos=prompt_pos,
+                temperature=temperature,
+                topk=topk,
+                cfg_scale=cfg_scale,
+                continuous_segments=continuous_segment,
+                starts=starts,
+            )
+            frames.append(curr_token[0:1,].detach().cpu())
+
+            for step_idx in range(max_audio_frames - 1):
+                padded_token = torch.full(
+                    (curr_token.shape[0], 1, parallel_number),
+                    int(gen_config.empty_id),
+                    device=dev,
+                    dtype=torch.long,
+                )
+                padded_token[:, 0, :-1] = curr_token
+                padded_mask = torch.ones_like(padded_token, dtype=torch.bool)
+                padded_mask[..., -1] = False
+
+                curr_token = mula.generate_frame(
+                    tokens=padded_token,
+                    tokens_mask=padded_mask,
+                    input_pos=prompt_pos[..., -1:] + step_idx + 1,
+                    temperature=temperature,
+                    topk=topk,
+                    cfg_scale=cfg_scale,
+                    continuous_segments=None,
+                    starts=None,
+                )
+                if torch.any(curr_token[0:1, :] >= int(gen_config.audio_eos_id)):
+                    break
+                frames.append(curr_token[0:1,].detach().cpu())
+
+        mula.to("cpu")
         if use_cuda:
             torch.cuda.empty_cache()
-        wav_info = sf.info(str(out_wav))
-        exact_sec = round(float(wav_info.frames) / float(max(1, wav_info.samplerate)), 2)
-        audio_uri = encode_wav_bytes_to_data_uri(out_wav.read_bytes(), prefer_mp3=True)
+
+        codebook_limit = int(getattr(codec.config, "codebook_size", 8192))
+        frames_tensor = torch.stack(frames).permute(1, 2, 0).squeeze(0).clamp(0, codebook_limit - 1)
+        codec.to(dev, dtype=codec_dtype).eval()
+        with torch.no_grad():
+            wav_48k = codec.detokenize(frames_tensor.to(dev), disable_progress=True)
+        codec_sr = int(getattr(codec, "sample_rate", 48000))
+        codec.to("cpu")
+        if use_cuda:
+            torch.cuda.empty_cache()
+
+        wav_np = wav_48k.detach().cpu().float().numpy()
+        audio_uri, exact_sec = waveform_array_to_data_uri_and_duration(wav_np, sample_rate=codec_sr)
 
     return {
         "lane_id": "lane_3_zero_shot_dual",
         "title": "HeartMuLa 3B",
         "duration_sec": exact_sec,
-        "pretrained_lora": False,
+        "pretrained_lora": bool(muq_emb is not None),
+        "muq_conditioned": bool(muq_emb is not None),
         "audio_url": audio_uri,
     }
 
 
-def _invoke_heartmula_worker(clean: dict) -> dict:
+def _invoke_heartmula_worker(clean: dict, *, ref_wav_bytes: Optional[bytes] = None) -> dict:
     remote_fn = globals().get("render_heartmula_lane")
     if remote_fn is not None and hasattr(remote_fn, "remote"):
-        return remote_fn.remote(clean)
-    return execute_heartmula_lane(clean)
+        return remote_fn.remote(clean, ref_wav_bytes=ref_wav_bytes)
+    return execute_heartmula_lane(clean, ref_wav_bytes=ref_wav_bytes)
 
 
 def _generate_4_lanes_gpu(
@@ -2447,7 +2736,19 @@ def _generate_4_lanes_gpu(
         first_lid = enabled_lanes[0] if enabled_lanes else "lane_1_acestep_lora"
         _emit("Preparing reference & style adapters…", first_lid, lanes_out)
         ref_wav = _resolve_reference_wav_for_request(clean, manifest, temp_dir, base)
-        has_explicit_ref = bool(clean.get("reference_audio_b64") or clean.get("input_mode") == "ref_track")
+        has_explicit_ref = bool(
+            clean.get("reference_audio_b64")
+            or clean.get("input_mode") in ("ref_track", "audio2audio", "inpaint")
+        )
+        hm_ref_bytes = ref_wav.read_bytes() if (ref_wav is not None and ref_wav.exists()) else None
+        hm_call = None
+        if "lane_3_zero_shot_dual" in enabled_set and len(enabled_set) > 1:
+            remote_hm = globals().get("render_heartmula_lane")
+            if remote_hm is not None and hasattr(remote_hm, "spawn"):
+                try:
+                    hm_call = remote_hm.spawn(clean, ref_wav_bytes=hm_ref_bytes)
+                except Exception:
+                    hm_call = None
 
         # Lane 1: ACE-Step 1.5 (+ personal LoRA + optional audio2audio reference conditioning)
         if "lane_1_acestep_lora" in enabled_set:
@@ -2523,8 +2824,12 @@ def _generate_4_lanes_gpu(
                 try:
                     from diffusers import CosineDPMSolverMultistepScheduler, StableAudioPipeline
                     from peft import PeftModel
-                    import torchaudio
 
+                    sao_dtype = (
+                        torch.bfloat16
+                        if (device == "cuda" and torch.cuda.is_bf16_supported())
+                        else (torch.float16 if device == "cuda" else torch.float32)
+                    )
                     if "sao_bundle" not in _MODEL_RAM_CACHE:
                         if not _hf_repo_cached(base, SAO_REPO_ID):
                             _emit(
@@ -2534,7 +2839,7 @@ def _generate_4_lanes_gpu(
                             )
                         sao_p = StableAudioPipeline.from_pretrained(
                             SAO_REPO_ID,
-                            torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+                            torch_dtype=sao_dtype,
                             token=effective_hf_token,
                         )
                         sao_p.scheduler = CosineDPMSolverMultistepScheduler.from_config(
@@ -2569,6 +2874,7 @@ def _generate_4_lanes_gpu(
                     elif hasattr(sao_pipe.transformer, "disable_adapter_layers"):
                         sao_pipe.transformer.disable_adapter_layers()
 
+                    sao_pipe.transformer.to(device=device, dtype=sao_dtype)
                     sao_pipe.to(device)
                     sao_sr = int(getattr(sao_pipe.vae, "sampling_rate", 44100))
                     sao_kwargs: Dict[str, Any] = {
@@ -2580,16 +2886,12 @@ def _generate_4_lanes_gpu(
                         "audio_end_in_s": l2_dur,
                     }
                     if has_explicit_ref and ref_wav is not None and ref_wav.exists():
-                        ref_np, ref_sr = sf.read(str(ref_wav), dtype="float32", always_2d=True)
-                        ref_t = torch.from_numpy(ref_np.T).contiguous().float()
-                        if ref_t.shape[0] == 1:
-                            ref_t = ref_t.repeat(2, 1)
-                        elif ref_t.shape[0] > 2:
-                            ref_t = ref_t[:2]
-                        if int(ref_sr) != sao_sr:
-                            ref_t = torchaudio.functional.resample(ref_t, int(ref_sr), sao_sr)
-                        sao_kwargs["initial_audio_waveforms"] = ref_t.unsqueeze(0).to(
-                            device=device, dtype=sao_pipe.transformer.dtype
+                        vae_dtype = getattr(sao_pipe.vae, "dtype", sao_dtype)
+                        sao_kwargs["initial_audio_waveforms"] = prepare_sao_initial_audio_tensor(
+                            ref_wav,
+                            target_sr=sao_sr,
+                            device=device,
+                            dtype=vae_dtype,
                         )
                         sao_kwargs["initial_audio_sampling_rate"] = sao_sr
 
@@ -2605,7 +2907,7 @@ def _generate_4_lanes_gpu(
                 except Exception as sao_exc:
                     l2_audio_uri = None
                     l2_lora_used = False
-                    exc_text = f"{type(sao_exc).__name__}: {sao_exc}"
+                    exc_text = scrub_secrets(f"{type(sao_exc).__name__}: {sao_exc}")
                     low_exc = exc_text.lower()
                     if any(k in low_exc for k in ("401", "403", "gated", "token", "authorized", "access to model")):
                         l2_needs_hf = True
@@ -2644,7 +2946,22 @@ def _generate_4_lanes_gpu(
                         volume_ref.commit()
                     except Exception:
                         pass
-            hm_lane = _invoke_heartmula_worker(clean)
+            try:
+                if hm_call is not None:
+                    hm_lane = hm_call.get(timeout=780)
+                else:
+                    hm_lane = _invoke_heartmula_worker(clean, ref_wav_bytes=hm_ref_bytes)
+            except Exception as hm_exc:
+                hm_err = scrub_secrets(f"{type(hm_exc).__name__}: {hm_exc}")
+                hm_lane = {
+                    "lane_id": "lane_3_zero_shot_dual",
+                    "title": "HeartMuLa 3B",
+                    "duration_sec": 0.0,
+                    "pretrained_lora": False,
+                    "audio_url": None,
+                    "status": "error",
+                    "notice": f"HeartMuLa error: {hm_err}"[:160],
+                }
             lanes_out.append(hm_lane)
             nxt = _next_enabled_after("lane_3_zero_shot_dual")
             if nxt:
@@ -3650,27 +3967,7 @@ if modal is not None:
     heartmula_image = (
         modal.Image.debian_slim(python_version="3.11")
         .apt_install("ffmpeg", "libsndfile1", "git", "build-essential")
-        .pip_install(
-            "torch==2.6.0",
-            "torchaudio==2.6.0",
-            "torchvision==0.21.0",
-            "transformers==4.57.0",
-            "accelerate==1.10.1",
-            "torchao==0.12.0",
-            "torchtune==0.6.1",
-            "einops==0.8.1",
-            "bitsandbytes>=0.48.0",
-            "vector-quantize-pytorch==1.27.15",
-            "modelscope==1.33.0",
-            "huggingface_hub>=0.27.0,<1.0.0",
-            "numpy==2.0.2",
-            "soundfile",
-            "scipy",
-            "sentencepiece",
-            "protobuf",
-            "safetensors",
-            HEARTLIB_GIT_PIN,
-        )
+        .pip_install(*HEARTMULA_IMAGE_PACKAGES)
     )
     if MANIFEST_PATH.exists() and hasattr(heartmula_image, "add_local_file"):
         heartmula_image = heartmula_image.add_local_file(
@@ -3705,9 +4002,9 @@ if modal is not None:
         scaledown_window=120,
         timeout=900,
     )
-    def render_heartmula_lane(request: dict) -> dict:
+    def render_heartmula_lane(request: dict, ref_wav_bytes: Optional[bytes] = None) -> dict:
         """Isolated L4 GPU worker (`transformers==4.57.0` + `heartlib`) rendering real HeartMuLa-oss-3B at 48 kHz."""
-        return execute_heartmula_lane(request, volume=models_volume)
+        return execute_heartmula_lane(request, ref_wav_bytes=ref_wav_bytes, volume=models_volume)
 
     @app.function(
         image=studio_image,

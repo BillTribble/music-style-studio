@@ -1154,6 +1154,11 @@ html:not([data-theme-mode='light']):not([data-theme-mode='dark']) #theme-toggle-
   color: var(--md-sys-color-on-surface-variant);
 }
 
+.stage-status-note.is-error {
+  color: var(--md-sys-color-error);
+  font-weight: 600;
+}
+
 .stage-actions {
   display: flex;
   align-items: center;

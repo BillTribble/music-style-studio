@@ -974,7 +974,103 @@ def main() -> None:
             if orig_sao_cls2 is not None:
                 real_diffusers.StableAudioPipeline = orig_sao_cls2
 
-    print("ALL 23 ASYNC, REAL HEARTMULA-3B, STABLE AUDIO DIT LORA, AUDIO2AUDIO, FAULT ISOLATION & EVAL CHECKS PASSED!")
+        # 23. `POST /generate/zip` (auth, durable render bundle, legacy base64-only job JSON, blind shuffle, CORS Content-Disposition)
+        assert client.post("/generate/zip", json={"job_id": "gen_1234567890_abcdef"}).status_code == 401
+        assert client.post("/generate/zip", headers=headers, json={"job_id": "bad_id"}).status_code == 400
+        assert client.post("/generate/zip", headers=headers, json={"job_id": "gen_9999999999_missing"}).status_code == 404
+
+        recent_gen = client.get("/generate/recent", headers=headers).json()
+        ready_job_id = recent_gen["latest_ready_job_id"]
+        assert ready_job_id
+        reloads_before_gen_zip = mod.models_volume.reload.aio_calls
+        r_gen_zip = client.post(
+            "/generate/zip",
+            headers={**headers, "Origin": "https://billtribble.github.io"},
+            json={"job_id": ready_job_id, "blind_shuffle": False, "lane_order": [0, 1, 2, 3]},
+        )
+        assert r_gen_zip.status_code == 200, r_gen_zip.text
+        assert mod.models_volume.reload.aio_calls == reloads_before_gen_zip + 1, "POST /generate/zip must force un-debounced reload.aio()"
+        assert r_gen_zip.headers.get("access-control-allow-origin") == "https://billtribble.github.io"
+        assert "content-disposition" in (r_gen_zip.headers.get("access-control-expose-headers") or "").lower()
+        with zipfile.ZipFile(io.BytesIO(r_gen_zip.content), "r") as zf:
+            g_names = zf.namelist()
+            g_audio = [n for n in g_names if n.endswith(".wav") or n.endswith(".mp3")]
+            assert len(g_audio) >= 1 and "audition_info.json" in g_names, g_names
+            info_doc = json.loads(zf.read("audition_info.json").decode("utf-8"))
+            assert info_doc["job_id"] == ready_job_id and info_doc["files"] == g_audio
+
+        # Blind-shuffle naming check + legacy base64-only job JSON (no `/models/renders/` directory)
+        legacy_job_id = "gen_1700000000_legacyb64"
+        legacy_uri = mod.synth_warm_chord_wav_data_uri(220.0, 120, seconds=1.0, sr=22050)
+        legacy_job_doc = {
+            "ok": True,
+            "job_id": legacy_job_id,
+            "status": "ready",
+            "stage": "Done",
+            "slice_id": "flowing_wave_27",
+            "created_at": "2026-12-02T06:55:00Z",
+            "updated_epoch": time.time(),
+            "bpm": 118,
+            "prompt": "Legacy base64-only render check",
+            "lanes": [
+                {
+                    "lane_id": "lane_1_acestep_lora",
+                    "title": "ACE-Step 1.5",
+                    "duration_sec": 1.0,
+                    "audio_url": legacy_uri,
+                }
+            ],
+        }
+        (Path(td) / "jobs").mkdir(parents=True, exist_ok=True)
+        (Path(td) / "jobs" / f"{legacy_job_id}.json").write_text(json.dumps(legacy_job_doc), encoding="utf-8")
+        r_legacy_zip = client.post(
+            "/generate/zip",
+            headers=headers,
+            json={"job_id": legacy_job_id, "blind_shuffle": True, "lane_order": [0, 1, 2, 3]},
+        )
+        assert r_legacy_zip.status_code == 200, r_legacy_zip.text
+        with zipfile.ZipFile(io.BytesIO(r_legacy_zip.content), "r") as zf:
+            l_names = zf.namelist()
+            assert "flowing_wave_27_01_track_a.wav" in l_names and "audition_info.json" in l_names, l_names
+
+        # 24. `POST /eval/zip` forces un-debounced reload.aio(), includes `eval_manifest.json` + `eval_summary.json` + `starred_ids`, and returns 404 (not empty 0-clip ZIP) when no audio files match
+        reloads_before_eval_zip = mod.models_volume.reload.aio_calls
+        r_eval_starred = client.post(
+            "/eval/zip",
+            headers={**headers, "Origin": "https://billtribble.github.io"},
+            json={
+                "eval_id": eval_id,
+                "row_ids": kept_ids,
+                "starred_ids": [kept_ids[0]],
+                "filter_view": "starred",
+            },
+        )
+        assert r_eval_starred.status_code == 200
+        assert mod.models_volume.reload.aio_calls == reloads_before_eval_zip + 1, "POST /eval/zip must force un-debounced reload.aio()"
+        with zipfile.ZipFile(io.BytesIO(r_eval_starred.content), "r") as zf:
+            es_names = zf.namelist()
+            assert "eval_manifest.json" in es_names and "eval_summary.json" in es_names, es_names
+            es_summary = json.loads(zf.read("eval_summary.json").decode("utf-8"))
+            assert es_summary["exported_clips"] == 2 and es_summary["filter_view"] == "starred"
+            assert [row["starred"] for row in es_summary["rows"]] == [True, False]
+
+        r_eval_empty = client.post(
+            "/eval/zip",
+            headers=headers,
+            json={"eval_id": eval_id, "row_ids": ["nonexistent_row_99"]},
+        )
+        assert r_eval_empty.status_code == 404, "0 matching audio files must return 404 JSON rather than an empty ZIP!"
+
+        # 25. `GET /eval/file` & `GET /generate/file` force un-debounced `reload.aio(0.0)` retry on initial miss
+        reloads_before_miss = mod.models_volume.reload.aio_calls
+        r_miss_eval = client.get(
+            f"/eval/file?eval_id={eval_id}&file=99_missing_clip.wav",
+            headers=headers,
+        )
+        assert r_miss_eval.status_code == 404
+        assert mod.models_volume.reload.aio_calls >= reloads_before_miss + 1, "Initial file miss must force un-debounced volume reload!"
+
+    print("ALL 26 ASYNC, ZIP DOWNLOAD, REAL HEARTMULA-3B, STABLE AUDIO DIT LORA, AUDIO2AUDIO, FAULT ISOLATION & EVAL CHECKS PASSED!")
 
 
 if __name__ == "__main__":

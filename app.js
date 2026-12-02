@@ -44,6 +44,8 @@
     currentRunCreatedAt: '',
     currentRunSliceId: '',
     stageNoteText: '',
+    stagePackingZip: false,
+    stageDownloadError: '',
     recentRuns: [],
     recentMenuOpen: false,
     laneResults: {},
@@ -92,6 +94,10 @@
     evalFilterRef: 'all',
     evalCuration: { starred: {}, dismissed: {} },
     evalAudioCache: {},
+    evalZipCache: {},
+    evalPackingZip: false,
+    evalDownloadError: '',
+    lastEvalAudioError: '',
     playingEvalRowId: null,
     activeEvalRowId: null,
     focusedEvalRowId: null,
@@ -227,6 +233,7 @@
     '/generate/status',
     '/generate/recent',
     '/generate/file',
+    '/generate/zip',
     '/eval/run',
     '/eval/status',
     '/eval/recent',
@@ -266,6 +273,13 @@
     return url.toString();
   }
 
+  function buildGenerateFileUrl(baseEndpoint, jobId, fileName) {
+    const url = new URL(buildEndpointRouteUrl(baseEndpoint, '/generate/file'));
+    url.searchParams.set('job_id', jobId);
+    url.searchParams.set('file', fileName);
+    return url.toString();
+  }
+
   function buildEvalStatusUrl(baseEndpoint, evalId) {
     const url = new URL(buildEndpointRouteUrl(baseEndpoint, '/eval/status'));
     url.searchParams.set('eval_id', evalId);
@@ -277,6 +291,17 @@
     url.searchParams.set('eval_id', evalId);
     url.searchParams.set('file', fileName);
     return url.toString();
+  }
+
+  function isSameModalOriginUrl(targetUrl) {
+    if (!state.modalEndpoint || !targetUrl) return false;
+    try {
+      const modalOrigin = new URL(state.modalEndpoint).origin;
+      const resolved = new URL(targetUrl, window.location.href);
+      return resolved.origin === modalOrigin;
+    } catch (_) {
+      return false;
+    }
   }
 
   function fmtSec(sec) {
@@ -823,8 +848,87 @@
     };
   }
 
+  const BLOB_REVOKE_DELAY_MS = 60000;
+  const ZIP_FETCH_TIMEOUT_MS = 60000;
+
+  function formatShortDownloadErr(err) {
+    const raw = String((err && err.message) || err || '').trim();
+    if (!raw) return 'Check Modal connection';
+    if (/401|403|passkey|unauthorized/i.test(raw)) return 'Invalid Modal passkey';
+    if (/404|not found/i.test(raw)) return 'Clip files unavailable (404)';
+    if (/abort|timed?\s*out/i.test(raw)) return 'Request timed out';
+    const httpMatch = raw.match(/HTTP\s*(\d{3})/i);
+    if (httpMatch) return 'Modal HTTP ' + httpMatch[1];
+    return raw.replace(/\s+/g, ' ').replace(/·/g, '-').slice(0, 42);
+  }
+
+  function countZipAudioEntries(zipBytes) {
+    if (!(zipBytes instanceof Uint8Array) || zipBytes.length < 22) return 0;
+    const dv = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+    const minPos = Math.max(0, zipBytes.length - 65557);
+    let eocdPos = -1;
+    for (let i = zipBytes.length - 22; i >= minPos; i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) {
+        eocdPos = i;
+        break;
+      }
+    }
+    if (eocdPos < 0) return 0;
+    const totalEntries = dv.getUint16(eocdPos + 10, true);
+    let pos = dv.getUint32(eocdPos + 16, true);
+    const dec = new TextDecoder();
+    let audioCount = 0;
+    for (let idx = 0; idx < totalEntries && pos + 46 <= zipBytes.length; idx++) {
+      if (dv.getUint32(pos, true) !== 0x02014b50) break;
+      const nameLen = dv.getUint16(pos + 28, true);
+      const extraLen = dv.getUint16(pos + 30, true);
+      const commentLen = dv.getUint16(pos + 32, true);
+      if (pos + 46 + nameLen > zipBytes.length) break;
+      const name = dec.decode(zipBytes.subarray(pos + 46, pos + 46 + nameLen));
+      if (/\.(mp3|wav)$/i.test(name)) {
+        audioCount += 1;
+      }
+      pos += 46 + nameLen + extraLen + commentLen;
+    }
+    return audioCount;
+  }
+
+  async function fetchBinaryWithModalAuth(targetUrl, fetchOpts, timeoutMs) {
+    const opts = Object.assign({}, fetchOpts || {});
+    const headers = Object.assign({}, opts.headers || {});
+    if (state.modalPasskey && isSameModalOriginUrl(targetUrl) && !headers.Authorization) {
+      headers.Authorization = 'Bearer ' + state.modalPasskey;
+    }
+    opts.headers = headers;
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const limitMs = timeoutMs || ZIP_FETCH_TIMEOUT_MS;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), limitMs) : 0;
+    if (ctrl) opts.signal = ctrl.signal;
+    try {
+      const res = await fetch(targetUrl, opts);
+      if (!res.ok) {
+        let errDetail = 'HTTP ' + res.status;
+        try {
+          const j = await res.json();
+          if (j && (j.error || j.detail)) {
+            errDetail = 'HTTP ' + res.status + ' ' + String(j.error || j.detail);
+          }
+        } catch (_) {}
+        throw new Error(errDetail);
+      }
+      const buf = await res.arrayBuffer();
+      return {
+        bytes: new Uint8Array(buf),
+        contentType: String(res.headers.get('content-type') || '').toLowerCase(),
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   function triggerBlobDownload(blob, fileName) {
-    const url = URL.createObjectURL(blob);
+    const safeBlob = blob instanceof Blob ? blob : new Blob([blob], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(safeBlob);
     const a = document.createElement('a');
     a.href = url;
     a.download = fileName;
@@ -834,47 +938,79 @@
     a.click();
     setTimeout(() => {
       if (a.parentNode) a.parentNode.removeChild(a);
+    }, 0);
+    setTimeout(() => {
       URL.revokeObjectURL(url);
-    }, 2000);
+    }, BLOB_REVOKE_DELAY_MS);
   }
 
-  function downloadSingleLane(laneId, displayPos) {
+  async function resolveRenderedLaneAudio(rendered) {
+    if (!rendered) return null;
+    if (typeof rendered.audio_url === 'string' && rendered.audio_url.startsWith('data:')) {
+      return dataUriToBytesAndExt(rendered.audio_url);
+    }
+    const candidateUrls = [];
+    if (typeof rendered.audio_url === 'string' && rendered.audio_url.trim()) {
+      candidateUrls.push(rendered.audio_url.trim());
+    }
+    if (rendered.file_name && state.generateJobId && isModalReady()) {
+      candidateUrls.push(buildGenerateFileUrl(state.modalEndpoint, state.generateJobId, rendered.file_name));
+    }
+    let lastErr = null;
+    for (let i = 0; i < candidateUrls.length; i++) {
+      try {
+        const fetched = await fetchBinaryWithModalAuth(candidateUrls[i], { method: 'GET' }, 45000);
+        if (fetched && fetched.bytes && fetched.bytes.length > 0) {
+          const hint = (String(rendered.file_name || '') + ' ' + fetched.contentType + ' ' + candidateUrls[i]).toLowerCase();
+          const isWav = hint.includes('wav');
+          return {
+            bytes: fetched.bytes,
+            ext: isWav ? '.wav' : '.mp3',
+            mime: isWav ? 'audio/wav' : 'audio/mpeg',
+          };
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (lastErr) throw lastErr;
+    return null;
+  }
+
+  async function downloadSingleLane(laneId, displayPos) {
     const rendered = state.laneResults[laneId];
-    if (!rendered || !rendered.audio_url) return;
-    const decoded = dataUriToBytesAndExt(rendered.audio_url);
-    if (!decoded) return;
+    if (!rendered) return;
+    state.stageDownloadError = '';
+    updateStageToolbar();
     const sliceSlug = cleanFileSlug(state.currentRunSliceId || state.activeSliceId, 'studio');
     const ts = compactRunTimestamp(state.currentRunCreatedAt);
     const modelSlug = state.blindShuffle
       ? 'track_' + String.fromCharCode(97 + (displayPos || 0))
       : LANE_DOWNLOAD_SLUGS[laneId] || cleanFileSlug(laneId, 'lane');
-    const fname = sliceSlug + '_' + modelSlug + '_' + ts + decoded.ext;
-    triggerBlobDownload(new Blob([decoded.bytes], { type: decoded.mime }), fname);
+
+    if (typeof rendered.audio_url === 'string' && rendered.audio_url.startsWith('data:')) {
+      const decoded = dataUriToBytesAndExt(rendered.audio_url);
+      if (decoded) {
+        triggerBlobDownload(new Blob([decoded.bytes], { type: decoded.mime }), sliceSlug + '_' + modelSlug + '_' + ts + decoded.ext);
+        return;
+      }
+    }
+    try {
+      const resolved = await resolveRenderedLaneAudio(rendered);
+      if (!resolved || !resolved.bytes) {
+        throw new Error('Clip files unavailable (404)');
+      }
+      triggerBlobDownload(
+        new Blob([resolved.bytes], { type: resolved.mime }),
+        sliceSlug + '_' + modelSlug + '_' + ts + resolved.ext
+      );
+    } catch (err) {
+      state.stageDownloadError = 'Download failed · ' + formatShortDownloadErr(err);
+      updateStageToolbar();
+    }
   }
 
-  function downloadAllLanesZip() {
-    if (!state.manifest || !Array.isArray(state.manifest.lanes)) return;
-    const sliceSlug = cleanFileSlug(state.currentRunSliceId || state.activeSliceId, 'studio');
-    const ts = compactRunTimestamp(state.currentRunCreatedAt);
-    const entries = [];
-
-    state.laneOrder.forEach((laneIdx, displayPos) => {
-      const laneDef = state.manifest.lanes[laneIdx];
-      if (!laneDef) return;
-      const rendered = state.laneResults[laneDef.lane_id];
-      if (!rendered || !rendered.audio_url) return;
-      const decoded = dataUriToBytesAndExt(rendered.audio_url);
-      if (!decoded) return;
-      const modelSlug = state.blindShuffle
-        ? '0' + (displayPos + 1) + '_track_' + String.fromCharCode(97 + displayPos)
-        : LANE_DOWNLOAD_SLUGS[laneDef.lane_id] || cleanFileSlug(laneDef.lane_id, 'lane');
-      entries.push({
-        name: sliceSlug + '_' + modelSlug + decoded.ext,
-        bytes: decoded.bytes,
-      });
-    });
-
-    if (!entries.length) return;
+  function buildAuditionZipFromEntries(entries, sliceSlug) {
     const metaInfo = {
       slice_id: state.currentRunSliceId || state.activeSliceId,
       job_id: state.generateJobId || null,
@@ -884,13 +1020,126 @@
       blind_shuffle: state.blindShuffle,
       files: entries.map((e) => e.name),
     };
-    entries.push({
+    const allEntries = entries.slice();
+    allEntries.push({
       name: 'audition_info.json',
       bytes: new TextEncoder().encode(JSON.stringify(metaInfo, null, 2) + '\n'),
     });
+    return buildStoreZipBlob(allEntries);
+  }
 
-    const zipBlob = buildStoreZipBlob(entries);
-    triggerBlobDownload(zipBlob, sliceSlug + '_audition_' + ts + '.zip');
+  async function downloadAllLanesZip() {
+    if (!state.manifest || !Array.isArray(state.manifest.lanes) || state.stagePackingZip) return;
+    state.stageDownloadError = '';
+    const sliceSlug = cleanFileSlug(state.currentRunSliceId || state.activeSliceId, 'studio');
+    const ts = compactRunTimestamp(state.currentRunCreatedAt);
+    const zipFileName = sliceSlug + '_audition_' + ts + '.zip';
+
+    const syncEntries = [];
+    let needsAsyncFetch = false;
+    state.laneOrder.forEach((laneIdx, displayPos) => {
+      const laneDef = state.manifest.lanes[laneIdx];
+      if (!laneDef) return;
+      const rendered = state.laneResults[laneDef.lane_id];
+      if (!rendered) return;
+      const hasDataUri = typeof rendered.audio_url === 'string' && rendered.audio_url.startsWith('data:');
+      if (hasDataUri) {
+        const decoded = dataUriToBytesAndExt(rendered.audio_url);
+        if (decoded && decoded.bytes && decoded.bytes.length > 0) {
+          const modelSlug = state.blindShuffle
+            ? '0' + (displayPos + 1) + '_track_' + String.fromCharCode(97 + displayPos)
+            : LANE_DOWNLOAD_SLUGS[laneDef.lane_id] || cleanFileSlug(laneDef.lane_id, 'lane');
+          syncEntries.push({
+            name: sliceSlug + '_' + modelSlug + decoded.ext,
+            bytes: decoded.bytes,
+          });
+          return;
+        }
+      }
+      if (rendered.audio_url || (rendered.file_name && state.generateJobId)) {
+        needsAsyncFetch = true;
+      }
+    });
+
+    // Synchronous fast path when all ready lanes are already data: URIs (preserves transient user activation)
+    if (!needsAsyncFetch && syncEntries.length > 0) {
+      updateStageToolbar();
+      const zipBlob = buildAuditionZipFromEntries(syncEntries, sliceSlug);
+      triggerBlobDownload(zipBlob, zipFileName);
+      return;
+    }
+
+    state.stagePackingZip = true;
+    updateStageToolbar();
+    let lastErr = null;
+    try {
+      // Try server-side POST /generate/zip first when backed by a Modal job_id and remote files
+      if (syncEntries.length === 0 && state.generateJobId && isModalReady()) {
+        try {
+          const zipRes = await fetchBinaryWithModalAuth(
+            buildEndpointRouteUrl(state.modalEndpoint, '/generate/zip'),
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                job_id: state.generateJobId,
+                blind_shuffle: state.blindShuffle,
+                lane_order: state.laneOrder,
+              }),
+            },
+            ZIP_FETCH_TIMEOUT_MS
+          );
+          if (zipRes && countZipAudioEntries(zipRes.bytes) > 0) {
+            triggerBlobDownload(new Blob([zipRes.bytes], { type: 'application/zip' }), zipFileName);
+            return;
+          }
+        } catch (srvErr) {
+          lastErr = srvErr;
+        }
+      }
+
+      const asyncEntries = [];
+      const tasks = state.laneOrder.map(async (laneIdx, displayPos) => {
+        const laneDef = state.manifest.lanes[laneIdx];
+        if (!laneDef) return null;
+        const rendered = state.laneResults[laneDef.lane_id];
+        if (!rendered || (!rendered.audio_url && !rendered.file_name)) return null;
+        try {
+          const resolved = await resolveRenderedLaneAudio(rendered);
+          if (!resolved || !resolved.bytes || resolved.bytes.length === 0) return null;
+          const modelSlug = state.blindShuffle
+            ? '0' + (displayPos + 1) + '_track_' + String.fromCharCode(97 + displayPos)
+            : LANE_DOWNLOAD_SLUGS[laneDef.lane_id] || cleanFileSlug(laneDef.lane_id, 'lane');
+          return {
+            displayPos: displayPos,
+            name: sliceSlug + '_' + modelSlug + resolved.ext,
+            bytes: resolved.bytes,
+          };
+        } catch (laneErr) {
+          lastErr = laneErr;
+          return null;
+        }
+      });
+
+      const settled = await Promise.all(tasks);
+      settled
+        .filter(Boolean)
+        .sort((a, b) => a.displayPos - b.displayPos)
+        .forEach((item) => {
+          asyncEntries.push({ name: item.name, bytes: item.bytes });
+        });
+
+      if (asyncEntries.length === 0) {
+        throw lastErr || new Error('No ready clips available');
+      }
+      const zipBlob = buildAuditionZipFromEntries(asyncEntries, sliceSlug);
+      triggerBlobDownload(zipBlob, zipFileName);
+    } catch (err) {
+      state.stageDownloadError = 'ZIP download failed · ' + formatShortDownloadErr(err);
+    } finally {
+      state.stagePackingZip = false;
+      updateStageToolbar();
+    }
   }
 
   const EXTRA_CORE_TRACK_META = {
@@ -2176,9 +2425,10 @@
   }
 
   function getReadyLanesCount() {
-    return Object.keys(state.laneResults).filter(
-      (k) => state.laneResults[k] && state.laneResults[k].audio_url
-    ).length;
+    return Object.keys(state.laneResults).filter((k) => {
+      const r = state.laneResults[k];
+      return Boolean(r && (r.audio_url || (r.file_name && state.generateJobId)));
+    }).length;
   }
 
   function resolveSliceDisplayName(sliceId) {
@@ -2207,14 +2457,30 @@
     const readyCount = getReadyLanesCount();
 
     if (dlAllBtn) {
-      dlAllBtn.disabled = readyCount === 0;
+      const spanEl = dlAllBtn.querySelector('span');
+      if (state.stagePackingZip) {
+        dlAllBtn.disabled = true;
+        if (spanEl) spanEl.textContent = 'Packing ZIP…';
+      } else {
+        dlAllBtn.disabled = readyCount === 0;
+        if (spanEl) spanEl.textContent = 'Download all';
+      }
     }
     if (noteEl) {
-      if (state.stageNoteText && !state.generating) {
+      if (state.stageDownloadError && !state.generating) {
+        noteEl.textContent = state.stageDownloadError;
+        noteEl.classList.add('is-error');
+        noteEl.setAttribute('role', 'alert');
+        noteEl.hidden = false;
+      } else if (state.stageNoteText && !state.generating) {
         noteEl.textContent = state.stageNoteText;
+        noteEl.classList.remove('is-error');
+        noteEl.removeAttribute('role');
         noteEl.hidden = false;
       } else {
         noteEl.textContent = '';
+        noteEl.classList.remove('is-error');
+        noteEl.removeAttribute('role');
         noteEl.hidden = true;
       }
     }
@@ -3255,11 +3521,15 @@
       lanesArr.forEach((item) => {
         if (!item || !item.lane_id) return;
         const hasAudio = Boolean(item.audio_url);
-        const hasNotice = Boolean(!hasAudio && (item.needs_hf_token || item.notice));
-        if (!hasAudio && !hasNotice) return;
+        const hasRemoteFile = Boolean(!hasAudio && item.file_name && state.generateJobId);
+        const hasNotice = Boolean(
+          !hasAudio && !hasRemoteFile && (item.needs_hf_token || item.notice || item.status === 'error')
+        );
+        if (!hasAudio && !hasRemoteFile && !hasNotice) return;
 
         const existing = state.laneResults[item.lane_id];
         if (hasAudio && existing && existing.audio_url === item.audio_url) return;
+        if (hasRemoteFile && existing && existing.file_name === item.file_name) return;
         if (hasNotice && existing && existing.needs_hf_token && existing.notice === item.notice) return;
 
         const copy = Object.assign({}, item);
@@ -3279,6 +3549,11 @@
               renderStage();
             }
           });
+        } else if (hasRemoteFile) {
+          copy.actual_duration_sec =
+            typeof copy.duration_sec === 'number' && copy.duration_sec > 0 ? copy.duration_sec : 0;
+          state.laneResults[copy.lane_id] = copy;
+          addedAnyNewLane = true;
         } else {
           copy.actual_duration_sec = 0;
           state.laneResults[copy.lane_id] = copy;
@@ -3516,6 +3791,7 @@
       state.playingLaneId = null;
       state.activeLaneId = null;
       state.laneResults = {};
+      state.stageDownloadError = '';
       state.generateJobId = jobId;
       state.currentRunCreatedAt = job.created_at || '';
       state.currentRunSliceId = job.slice_id || state.activeSliceId;
@@ -3593,6 +3869,7 @@
     state.currentRunCreatedAt = new Date().toISOString();
     state.currentRunSliceId = state.activeSliceId;
     state.stageNoteText = '';
+    state.stageDownloadError = '';
     state.modalErrorText = '';
     state.modalAuthError = false;
     state.generating = true;
@@ -3980,13 +4257,21 @@
     }
 
     if (noteEl) {
-      if (state.evalRunning) {
-        const remStr = formatCountdownSec(getEvalRemainingSec());
-        noteEl.textContent = readyCount + ' / ' + total + ' · ' + remStr;
-      } else if (readyCount > 0) {
-        noteEl.textContent = readyCount + ' / ' + total + ' ready';
+      if (state.evalDownloadError && !state.evalRunning) {
+        noteEl.textContent = state.evalDownloadError;
+        noteEl.classList.add('is-error');
+        noteEl.setAttribute('role', 'alert');
       } else {
-        noteEl.textContent = total + ' clips · 30s ACE-Step';
+        noteEl.classList.remove('is-error');
+        noteEl.removeAttribute('role');
+        if (state.evalRunning) {
+          const remStr = formatCountdownSec(getEvalRemainingSec());
+          noteEl.textContent = readyCount + ' / ' + total + ' · ' + remStr;
+        } else if (readyCount > 0) {
+          noteEl.textContent = readyCount + ' / ' + total + ' ready';
+        } else {
+          noteEl.textContent = total + ' clips · 30s ACE-Step';
+        }
       }
     }
 
@@ -4001,15 +4286,20 @@
     }
 
     if (dlBtn && dlLabel) {
-      dlBtn.disabled = filteredReadyCount === 0 || !state.evalId;
-      if (state.evalFilterView === 'starred' && filteredReadyCount > 0) {
-        dlLabel.textContent = 'Download starred (' + filteredReadyCount + ')';
-      } else if (filteredReadyCount > 0 && filteredReadyCount < readyCount) {
-        dlLabel.textContent = 'Download filtered (' + filteredReadyCount + ')';
-      } else if (readyCount > 0) {
-        dlLabel.textContent = 'Download all (' + readyCount + ')';
+      if (state.evalPackingZip) {
+        dlBtn.disabled = true;
+        dlLabel.textContent = 'Packing ZIP…';
       } else {
-        dlLabel.textContent = 'Download (.zip)';
+        dlBtn.disabled = filteredReadyCount === 0 || !state.evalId;
+        if (state.evalFilterView === 'starred' && filteredReadyCount > 0) {
+          dlLabel.textContent = 'Download starred (' + filteredReadyCount + ')';
+        } else if (filteredReadyCount > 0 && filteredReadyCount < readyCount) {
+          dlLabel.textContent = 'Download filtered (' + filteredReadyCount + ')';
+        } else if (readyCount > 0) {
+          dlLabel.textContent = 'Download all (' + readyCount + ')';
+        } else {
+          dlLabel.textContent = 'Download (.zip)';
+        }
       }
     }
 
@@ -4321,14 +4611,14 @@
     if (cached && cached.blobUrl && cached.bytes) return cached;
     if (cached && cached.promise) return cached.promise;
 
-    const p = fetch(buildEvalFileUrl(state.modalEndpoint, evalId, row.file_name), {
-      method: 'GET',
-      headers: { Authorization: 'Bearer ' + state.modalPasskey },
-    })
-      .then(async (res) => {
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const buf = await res.arrayBuffer();
-        const bytes = new Uint8Array(buf);
+    const p = fetchBinaryWithModalAuth(
+      buildEvalFileUrl(state.modalEndpoint, evalId, row.file_name),
+      { method: 'GET' },
+      35000
+    )
+      .then((fetched) => {
+        const bytes = fetched.bytes;
+        if (!bytes || bytes.length === 0) throw new Error('Empty audio file');
         const ext = row.file_name.endsWith('.wav') ? 'wav' : 'mp3';
         const mime = ext === 'wav' ? 'audio/wav' : 'audio/mpeg';
         const blob = new Blob([bytes], { type: mime });
@@ -4337,7 +4627,8 @@
         state.evalAudioCache[key] = entry;
         return entry;
       })
-      .catch(() => {
+      .catch((err) => {
+        state.lastEvalAudioError = formatShortDownloadErr(err);
         delete state.evalAudioCache[key];
         return null;
       });
@@ -4536,8 +4827,16 @@
   async function downloadSingleEvalRow(rowId) {
     const row = state.evalRows.find((r) => r.row_id === rowId);
     if (!row || row.status !== 'ready' || !row.file_name || !state.evalId) return;
+    state.evalDownloadError = '';
+    state.lastEvalAudioError = '';
+    updateEvalToolbarAndCountdownInPlace();
     const entry = await ensureEvalRowAudio(state.evalId, row);
-    if (!entry || !entry.bytes) return;
+    if (!entry || !entry.bytes) {
+      state.evalDownloadError =
+        'Download failed · ' + (state.lastEvalAudioError || 'Clip files unavailable');
+      updateEvalToolbarAndCountdownInPlace();
+      return;
+    }
     const mime = entry.ext === 'wav' ? 'audio/wav' : 'audio/mpeg';
     const fileName =
       String(row.row_index).padStart(2, '0') +
@@ -4550,54 +4849,194 @@
     triggerBlobDownload(new Blob([entry.bytes], { type: mime }), fileName);
   }
 
-  async function downloadEvalZip() {
-    if (!state.evalId) return;
-    const readyVisible = getFilteredEvalRows().filter((r) => r.status === 'ready' && r.file_name);
-    if (readyVisible.length === 0) return;
+  function formatEvalRowZipFileName(row, ext) {
+    return (
+      String(row.row_index).padStart(2, '0') +
+      '_' +
+      cleanFileSlug(row.sweep_short || row.sweep_id, 'sweep') +
+      '_' +
+      cleanFileSlug(row.slice_id, 'style') +
+      '.' +
+      (ext || 'mp3')
+    );
+  }
 
-    const dlBtn = document.getElementById('evalDownloadZipBtn');
-    const dlLabel = document.getElementById('evalDownloadZipLabel');
-    if (dlBtn) dlBtn.disabled = true;
-    if (dlLabel) dlLabel.textContent = 'Packing ZIP…';
+  function buildClientEvalZipBlob(evalId, audioEntries, exportedRows) {
+    const enc = new TextEncoder();
+    const manifestDoc = {
+      eval_id: evalId,
+      filter_view: state.evalFilterView,
+      exported_count: audioEntries.length,
+      rows: exportedRows.map((r) => {
+        const copy = Object.assign({}, r);
+        delete copy.audio_url;
+        copy.starred = isEvalRowStarred(r);
+        return copy;
+      }),
+    };
+    const summaryDoc = {
+      eval_id: evalId,
+      filter_view: state.evalFilterView,
+      exported_clips: audioEntries.length,
+      rows: exportedRows.map((r) => ({
+        row_index: r.row_index,
+        sweep: r.sweep_label,
+        style: r.style_label,
+        reference: r.ref_label,
+        prompt: r.prompt,
+        bpm: r.bpm,
+        starred: isEvalRowStarred(r),
+      })),
+    };
+    const allEntries = audioEntries.slice();
+    allEntries.push({
+      name: 'eval_manifest.json',
+      bytes: enc.encode(JSON.stringify(manifestDoc, null, 2) + '\n'),
+    });
+    allEntries.push({
+      name: 'eval_summary.json',
+      bytes: enc.encode(JSON.stringify(summaryDoc, null, 2) + '\n'),
+    });
+    return buildStoreZipBlob(allEntries);
+  }
+
+  async function downloadEvalZip() {
+    if (state.evalPackingZip) return;
+    state.evalDownloadError = '';
+    state.lastEvalAudioError = '';
+    if (!state.evalId || !isModalReady()) {
+      state.evalDownloadError = 'ZIP download failed · Connect Modal first';
+      updateEvalToolbarAndCountdownInPlace();
+      return;
+    }
+    const readyVisible = getFilteredEvalRows().filter((r) => r.status === 'ready' && r.file_name);
+    if (readyVisible.length === 0) {
+      state.evalDownloadError = 'ZIP download failed · No ready clips';
+      updateEvalToolbarAndCountdownInPlace();
+      return;
+    }
+
+    const evalId = state.evalId;
+    const suffix = state.evalFilterView === 'starred' ? '_starred' : '';
+    const zipFileName = 'style_studio_eval_' + evalId + suffix + '.zip';
+    const zipCacheKey =
+      evalId +
+      ':' +
+      state.evalFilterView +
+      ':' +
+      readyVisible.map((r) => r.row_id + (isEvalRowStarred(r) ? '*' : '')).join(',');
+
+    // Fast Path 0: Fresh cached ZIP blob (0ms synchronous — preserves transient user activation)
+    const cachedZip = state.evalZipCache[zipCacheKey];
+    if (cachedZip && cachedZip.blob && Date.now() - cachedZip.createdAt < 120000) {
+      updateEvalToolbarAndCountdownInPlace();
+      triggerBlobDownload(cachedZip.blob, zipFileName);
+      return;
+    }
+
+    // Fast Path 1: All visible rows already cached in memory (0ms synchronous)
+    const allCachedAudio = [];
+    let allRowsInRam = true;
+    for (let i = 0; i < readyVisible.length; i++) {
+      const r = readyVisible[i];
+      const hit = state.evalAudioCache[evalId + ':' + r.file_name];
+      if (hit && hit.bytes && hit.bytes.length > 0) {
+        allCachedAudio.push({
+          name: formatEvalRowZipFileName(r, hit.ext),
+          bytes: hit.bytes,
+        });
+      } else {
+        allRowsInRam = false;
+        break;
+      }
+    }
+    if (allRowsInRam && allCachedAudio.length === readyVisible.length) {
+      const zipBlob = buildClientEvalZipBlob(evalId, allCachedAudio, readyVisible);
+      state.evalZipCache[zipCacheKey] = { blob: zipBlob, createdAt: Date.now() };
+      updateEvalToolbarAndCountdownInPlace();
+      triggerBlobDownload(zipBlob, zipFileName);
+      return;
+    }
+
+    state.evalPackingZip = true;
+    updateEvalToolbarAndCountdownInPlace();
+    let lastErr = null;
 
     try {
-      const entries = [];
-      for (let i = 0; i < readyVisible.length; i++) {
-        const row = readyVisible[i];
-        const fetched = await ensureEvalRowAudio(state.evalId, row);
-        if (!fetched || !fetched.bytes) continue;
-        const fname =
-          String(row.row_index).padStart(2, '0') +
-          '_' +
-          cleanFileSlug(row.sweep_short || row.sweep_id, 'sweep') +
-          '_' +
-          cleanFileSlug(row.slice_id, 'style') +
-          '.' +
-          fetched.ext;
-        entries.push({ name: fname, bytes: fetched.bytes });
+      // Fast Path 2: Single-request server-side POST /eval/zip on Modal
+      try {
+        const wantedIds = readyVisible.map((r) => r.row_id);
+        const starredIds = readyVisible.filter((r) => isEvalRowStarred(r)).map((r) => r.row_id);
+        const srvRes = await fetchBinaryWithModalAuth(
+          buildEndpointRouteUrl(state.modalEndpoint, '/eval/zip'),
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              eval_id: evalId,
+              row_ids: wantedIds,
+              starred_ids: starredIds,
+              filter_view: state.evalFilterView,
+            }),
+          },
+          ZIP_FETCH_TIMEOUT_MS
+        );
+        if (srvRes && countZipAudioEntries(srvRes.bytes) >= readyVisible.length) {
+          const srvBlob = new Blob([srvRes.bytes], { type: 'application/zip' });
+          state.evalZipCache[zipCacheKey] = { blob: srvBlob, createdAt: Date.now() };
+          triggerBlobDownload(srvBlob, zipFileName);
+          return;
+        }
+      } catch (srvZipErr) {
+        lastErr = srvZipErr;
       }
-      if (entries.length === 0) return;
-      const summary = {
-        eval_id: state.evalId,
-        filter_view: state.evalFilterView,
-        exported_clips: entries.length,
-        rows: readyVisible.map((r) => ({
-          row_index: r.row_index,
-          sweep: r.sweep_label,
-          style: r.style_label,
-          reference: r.ref_label,
-          prompt: r.prompt,
-          bpm: r.bpm,
-          starred: isEvalRowStarred(r),
-        })),
-      };
-      entries.push({
-        name: 'eval_summary.json',
-        bytes: new TextEncoder().encode(JSON.stringify(summary, null, 2) + '\n'),
-      });
-      const zipBlob = buildStoreZipBlob(entries);
-      triggerBlobDownload(zipBlob, 'style_studio_eval_' + state.evalId + '.zip');
+
+      // Fallback Path 3: Bounded-concurrency (6 parallel) GET /eval/file fetches + client ZIP
+      const resultsByIdx = new Array(readyVisible.length);
+      let cursor = 0;
+      const concurrency = Math.min(6, readyVisible.length);
+      const workers = [];
+      for (let w = 0; w < concurrency; w++) {
+        workers.push(
+          (async () => {
+            while (cursor < readyVisible.length) {
+              const idx = cursor++;
+              const row = readyVisible[idx];
+              const fetched = await ensureEvalRowAudio(evalId, row);
+              if (fetched && fetched.bytes && fetched.bytes.length > 0) {
+                resultsByIdx[idx] = {
+                  row: row,
+                  entry: {
+                    name: formatEvalRowZipFileName(row, fetched.ext),
+                    bytes: fetched.bytes,
+                  },
+                };
+              }
+            }
+          })()
+        );
+      }
+      await Promise.all(workers);
+
+      const audioEntries = [];
+      const exportedRows = [];
+      for (let i = 0; i < resultsByIdx.length; i++) {
+        if (resultsByIdx[i]) {
+          audioEntries.push(resultsByIdx[i].entry);
+          exportedRows.push(resultsByIdx[i].row);
+        }
+      }
+      if (audioEntries.length === 0) {
+        throw lastErr || new Error(state.lastEvalAudioError || 'Clip files unavailable (404)');
+      }
+
+      const zipBlob = buildClientEvalZipBlob(evalId, audioEntries, exportedRows);
+      state.evalZipCache[zipCacheKey] = { blob: zipBlob, createdAt: Date.now() };
+      triggerBlobDownload(zipBlob, zipFileName);
+    } catch (err) {
+      state.evalDownloadError = 'ZIP download failed · ' + formatShortDownloadErr(err);
     } finally {
+      state.evalPackingZip = false;
       updateEvalToolbarAndCountdownInPlace();
     }
   }
@@ -4844,6 +5283,7 @@
       state.autoplayPendingAfterEvalRowId = null;
       state.playingEvalRowId = null;
       state.activeEvalRowId = null;
+      state.evalDownloadError = '';
       ingestEvalPayload(ev);
 
       const isLive = ev.status === 'queued' || ev.status === 'running';
@@ -4927,6 +5367,7 @@
     closeEvalRecentMenu();
     state.playingEvalRowId = null;
     state.activeEvalRowId = null;
+    state.evalDownloadError = '';
     state.evalRows = buildClientEvalPlan(state.manifest);
     state.evalCompletedRows = 0;
     state.evalTotalRows = state.evalRows.length || 21;

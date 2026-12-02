@@ -697,6 +697,100 @@ def read_render_file_bytes(job_id: str, file_name: str, root: Optional[Path] = N
     return target.read_bytes(), media_type, file_name
 
 
+def build_generate_zip_bytes(
+    job_id: str,
+    *,
+    blind_shuffle: bool = False,
+    lane_order: Optional[List[int]] = None,
+    root: Optional[Path] = None,
+) -> Tuple[Optional[bytes], str, str]:
+    """Pack all ready rendered audio lanes + `audition_info.json` into a store ZIP archive.
+
+    Supports both durable `/models/renders/<dir>/*.wav|*.mp3` files and legacy/in-flight
+    `/models/jobs/<job_id>.json` base64 `data:` URIs.
+    Returns `(zip_bytes_or_none, zip_filename, error_message_if_none)`.
+    """
+    import zipfile
+
+    if not is_valid_job_id(job_id):
+        return None, "", "Invalid job_id parameter."
+    base = root or models_root()
+    job = read_generate_job_status(job_id, root=base)
+    if job is None:
+        return None, "", "Generate job not found or expired."
+
+    slice_slug = safe_slug(job.get("slice_id"), default="studio")
+    ts_slug = _compact_ts_from_iso(job.get("created_at"))
+    lanes_raw = [x for x in (job.get("lanes") or []) if isinstance(x, dict) and x.get("lane_id")]
+    by_lane_id: Dict[str, dict] = {str(x["lane_id"]): x for x in lanes_raw}
+
+    ordered_defs: List[dict] = []
+    if isinstance(lane_order, list) and lane_order:
+        seen_idx = set()
+        for raw_idx in lane_order:
+            try:
+                idx = int(raw_idx)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= idx < len(LANE_DEFS) and idx not in seen_idx:
+                seen_idx.add(idx)
+                ordered_defs.append(LANE_DEFS[idx])
+    for d in LANE_DEFS:
+        if d not in ordered_defs:
+            ordered_defs.append(d)
+
+    entries: List[Tuple[str, bytes]] = []
+    for display_pos, d in enumerate(ordered_defs):
+        lid = d["lane_id"]
+        lm = by_lane_id.get(lid)
+        if not lm:
+            continue
+        raw_audio: Optional[bytes] = None
+        ext = ".wav"
+        fname_meta = str(lm.get("file_name") or "").strip()
+        if fname_meta and RENDER_FILE_RE.match(fname_meta):
+            found = read_render_file_bytes(job_id, fname_meta, root=base)
+            if found is not None:
+                raw_audio = found[0]
+                ext = ".wav" if fname_meta.endswith(".wav") else ".mp3"
+        if raw_audio is None and lm.get("audio_url"):
+            decoded_bytes, mime = _strip_data_uri_b64(str(lm.get("audio_url") or ""))
+            if decoded_bytes:
+                raw_audio = decoded_bytes
+                ext = ".wav" if "wav" in (mime or "").lower() else ".mp3"
+        if not raw_audio:
+            continue
+
+        if blind_shuffle:
+            track_letter = chr(97 + (display_pos % 26))
+            model_slug = f"{display_pos + 1:02d}_track_{track_letter}"
+        else:
+            model_slug = LANE_FILE_SLUGS.get(lid, f"{display_pos + 1:02d}_{safe_slug(lid, 'lane')}")
+        arc_name = f"{slice_slug}_{model_slug}{ext}"
+        entries.append((arc_name, raw_audio))
+
+    if not entries:
+        return None, "", "No rendered audio files found for this run."
+
+    meta_info = {
+        "slice_id": job.get("slice_id") or slice_slug,
+        "job_id": job_id.strip(),
+        "created_at": job.get("created_at") or utc_now_iso(),
+        "bpm": job.get("bpm", 120),
+        "prompt": str(job.get("prompt") or ""),
+        "blind_shuffle": bool(blind_shuffle),
+        "files": [name for name, _ in entries],
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for arc_name, raw_audio in entries:
+            zf.writestr(arc_name, raw_audio)
+        zf.writestr("audition_info.json", json.dumps(meta_info, indent=2) + "\n")
+
+    zip_filename = f"{slice_slug}_audition_{ts_slug}.zip"
+    return buf.getvalue(), zip_filename, ""
+
+
 def list_recent_generate_runs(limit: int = 15, root: Optional[Path] = None) -> dict:
     base = root or models_root()
     by_id: Dict[str, dict] = {}
@@ -4097,8 +4191,14 @@ if modal is not None:
             allow_origin_regex=DEFAULT_CORS_ORIGIN_REGEX,
             allow_methods=["GET", "POST", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type"],
+            expose_headers=["Content-Disposition"],
             max_age=86400,
         )
+
+        @web_app.exception_handler(Exception)
+        async def _unhandled_exception_handler(_req: FastAPIRequest, exc: Exception):
+            safe_msg = scrub_secrets(str(exc))
+            return JSONResponse({"ok": False, "error": safe_msg, "detail": safe_msg}, status_code=500)
 
         def _check_auth(req: FastAPIRequest) -> Optional[JSONResponse]:
             ok, status, detail = verify_bearer_passkey(
@@ -4237,6 +4337,9 @@ if modal is not None:
                 await _reload_volume_async(models_volume, 1.0)
                 found = await asyncio.to_thread(read_render_file_bytes, job_id, file_name)
                 if found is None:
+                    await _reload_volume_async(models_volume, 0.0)
+                    found = await asyncio.to_thread(read_render_file_bytes, job_id, file_name)
+                if found is None:
                     return JSONResponse({"ok": False, "error": "Render file not found."}, status_code=404)
                 raw_bytes, media_type, safe_name = found
                 return Response(
@@ -4245,7 +4348,49 @@ if modal is not None:
                     headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
                 )
             except Exception as exc:
-                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+                safe_err = scrub_secrets(str(exc))
+                return JSONResponse({"ok": False, "error": safe_err, "detail": safe_err}, status_code=502)
+
+        @web_app.post("/generate/zip")
+        async def generate_zip(req: FastAPIRequest):
+            denied = _check_auth(req)
+            if denied is not None:
+                return denied
+            try:
+                raw = await req.body()
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except Exception:
+                return JSONResponse({"ok": False, "error": "Invalid JSON body."}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"ok": False, "error": "JSON object expected."}, status_code=400)
+            job_id = str(body.get("job_id") or "").strip()
+            if not is_valid_job_id(job_id):
+                return JSONResponse({"ok": False, "error": "Invalid job_id parameter."}, status_code=400)
+            blind_shuffle = bool(body.get("blind_shuffle", False))
+            raw_order = body.get("lane_order")
+            lane_order = raw_order if isinstance(raw_order, list) else None
+            try:
+                await _reload_volume_async(models_volume, 0.0)
+                zip_bytes, zip_name, err_msg = await asyncio.to_thread(
+                    lambda: build_generate_zip_bytes(
+                        job_id,
+                        blind_shuffle=blind_shuffle,
+                        lane_order=lane_order,
+                    )
+                )
+                if zip_bytes is None:
+                    return JSONResponse(
+                        {"ok": False, "error": err_msg or "Generate run not found."},
+                        status_code=404,
+                    )
+                return Response(
+                    content=zip_bytes,
+                    media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{zip_name}"'},
+                )
+            except Exception as exc:
+                safe_err = scrub_secrets(str(exc))
+                return JSONResponse({"ok": False, "error": safe_err, "detail": safe_err}, status_code=502)
 
         @web_app.post("/")
         @web_app.post("/generate")
@@ -4376,6 +4521,9 @@ if modal is not None:
                 await _reload_volume_async(models_volume, 1.0)
                 found = await asyncio.to_thread(read_eval_file_bytes, eval_id, file_name)
                 if found is None:
+                    await _reload_volume_async(models_volume, 0.0)
+                    found = await asyncio.to_thread(read_eval_file_bytes, eval_id, file_name)
+                if found is None:
                     return JSONResponse({"ok": False, "error": "Eval audio file not found."}, status_code=404)
                 raw_bytes, media_type, safe_name = found
                 return Response(
@@ -4384,7 +4532,8 @@ if modal is not None:
                     headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
                 )
             except Exception as exc:
-                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+                safe_err = scrub_secrets(str(exc))
+                return JSONResponse({"ok": False, "error": safe_err, "detail": safe_err}, status_code=502)
 
         @web_app.post("/eval/zip")
         async def eval_zip(req: FastAPIRequest):
@@ -4403,51 +4552,84 @@ if modal is not None:
                 return JSONResponse({"ok": False, "error": "Invalid eval_id parameter."}, status_code=400)
             wanted_ids = body.get("row_ids")
             wanted_set = {str(x) for x in wanted_ids} if isinstance(wanted_ids, list) and wanted_ids else None
+            starred_raw = body.get("starred_ids")
+            starred_set = {str(x) for x in starred_raw} if isinstance(starred_raw, list) else set()
+            filter_view = str(body.get("filter_view") or "all").strip()[:32]
 
-            def _build_zip() -> Optional[bytes]:
+            def _build_zip() -> Tuple[Optional[bytes], str]:
                 import zipfile
 
                 st = read_eval_status(eval_id)
                 if st is None:
-                    return None
+                    return None, "Eval run not found."
                 rows = [
                     r for r in (st.get("rows") or [])
                     if r.get("status") == "ready"
                     and r.get("file_name")
                     and (wanted_set is None or r.get("row_id") in wanted_set)
                 ]
+                audio_entries: List[Tuple[str, bytes, dict]] = []
+                for r in rows:
+                    fname = str(r.get("file_name") or "")
+                    if not RENDER_FILE_RE.match(fname):
+                        continue
+                    found = read_eval_file_bytes(eval_id, fname)
+                    if found is not None:
+                        audio_entries.append((found[2], found[0], r))
+                if not audio_entries:
+                    return None, "No ready eval audio clips found to export."
+
+                exported_rows = [item[2] for item in audio_entries]
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
                     manifest_doc = {
                         "eval_id": eval_id,
-                        "exported_count": len(rows),
+                        "filter_view": filter_view,
+                        "exported_count": len(audio_entries),
                         "rows": [
-                            {k: v for k, v in r.items() if k != "audio_url"}
-                            for r in rows
+                            {
+                                **{k: v for k, v in r.items() if k != "audio_url"},
+                                "starred": str(r.get("row_id") or "") in starred_set,
+                            }
+                            for r in exported_rows
                         ],
                     }
-                    zf.writestr("eval_manifest.json", json.dumps(manifest_doc, indent=2))
-                    for r in rows:
-                        fname = str(r.get("file_name") or "")
-                        if not RENDER_FILE_RE.match(fname):
-                            continue
-                        found = read_eval_file_bytes(eval_id, fname)
-                        if found is not None:
-                            zf.writestr(found[2], found[0])
-                return buf.getvalue()
+                    summary_doc = {
+                        "eval_id": eval_id,
+                        "filter_view": filter_view,
+                        "exported_clips": len(audio_entries),
+                        "rows": [
+                            {
+                                "row_index": r.get("row_index"),
+                                "sweep": r.get("sweep_label"),
+                                "style": r.get("style_label"),
+                                "reference": r.get("ref_label"),
+                                "prompt": r.get("prompt"),
+                                "bpm": r.get("bpm"),
+                                "starred": str(r.get("row_id") or "") in starred_set,
+                            }
+                            for r in exported_rows
+                        ],
+                    }
+                    zf.writestr("eval_manifest.json", json.dumps(manifest_doc, indent=2) + "\n")
+                    zf.writestr("eval_summary.json", json.dumps(summary_doc, indent=2) + "\n")
+                    for arc_name, raw_bytes, _ in audio_entries:
+                        zf.writestr(arc_name, raw_bytes)
+                return buf.getvalue(), ""
 
             try:
-                await _reload_volume_async(models_volume, 1.0)
-                zip_bytes = await asyncio.to_thread(_build_zip)
+                await _reload_volume_async(models_volume, 0.0)
+                zip_bytes, err_msg = await asyncio.to_thread(_build_zip)
                 if zip_bytes is None:
-                    return JSONResponse({"ok": False, "error": "Eval run not found."}, status_code=404)
+                    return JSONResponse({"ok": False, "error": err_msg or "Eval run not found."}, status_code=404)
                 return Response(
                     content=zip_bytes,
                     media_type="application/zip",
-                    headers={"Content-Disposition": f'attachment; filename="{eval_id}.zip"'},
+                    headers={"Content-Disposition": f'attachment; filename="style_studio_eval_{eval_id}.zip"'},
                 )
             except Exception as exc:
-                return JSONResponse({"ok": False, "error": str(exc), "detail": str(exc)}, status_code=502)
+                safe_err = scrub_secrets(str(exc))
+                return JSONResponse({"ok": False, "error": safe_err, "detail": safe_err}, status_code=502)
 
         return web_app
 
